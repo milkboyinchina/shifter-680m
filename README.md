@@ -97,6 +97,19 @@ Why the wall is where it is:
   the 20.5 % of per-token traffic that is routed experts, and on an APU "VRAM → GTT → host" is one
   DRAM pool; dGPU spill is PCIe-bound and unverified.
 
+### Why I'm stopping here
+
+This is not a "we ran out of ideas" statement, it's a scope decision: the last ~10–15 % is not a
+tuning flag, and it is the same order as the host-side effects this box shows anyway. The 22 GB
+engram does not fit in 32 GB of RAM, so it is read from NVMe every session (cold vs warm engram on a
+780M with this engine: 600–651 vs 801 tok/s prefill); 131K runs already peak at 360–422 MiB of swap;
+and the platform is deliberately left stock — `powersave` governor with `amd_pstate=active`, DPM
+untouched, 8 GB UMA carve fixed. Chasing the remainder would mean tuning the *host* (governor,
+carve, headless boot, page-cache pinning), which is a platform change rather than an engine
+improvement, and it would not reproduce on someone else's box. So the headroom is documented and
+left where it is: anyone who gets past it with an engine-side change is welcome to follow the
+"where you can beat us" list.
+
 ### What would actually move it — and where you can beat us
 
 If you have an RDNA2 box (680M, 660M, 610M, Van Gogh, or a `gfx10` dGPU) and can improve any of these,
