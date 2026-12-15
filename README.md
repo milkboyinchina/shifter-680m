@@ -71,6 +71,62 @@ comparison is "best daily-driver config each", not an equal-algorithm benchmark.
 ranges, memory envelopes and reproduction commands:
 [`docs/shifter-680m-performance.md`](docs/shifter-680m-performance.md).
 
+## Ceiling on the 680M — how much is left?
+
+Measured against the hardware limits, this engine is within roughly **10–15 %** of what a Radeon
+680M can do on this box. The remaining headroom is not in tuning flags:
+
+| axis | measured | physical ceiling | left |
+|---|---|---|---:|
+| Decode, 1-token | 14.60 tok/s, **37.4 GB/s = 73 %** of the 51.2 GB/s LPDDR5-6400 wire | ~41 GB/s practical (~80 % wire) ≈ 16.5 tok/s | **~+10–13 %** |
+| Decode, MTP `K=4` | 34.00 tok/s (85.9 % accept, 2.33×) | ≈ 38 tok/s at the same acceptance | **~+11 %** |
+| Prefill, 3.5K | 522.4 tok/s, **79–86 %** of practical roofline; FlashAttention at 2.20 TFLOPS useful | ~600 tok/s | **~+10–20 %** |
+| Prefill, 128K | 293.0 tok/s | attention-bound (`attn.core` 8 % → 48 % of prefill) | tuning target |
+| Memory | 7.97 / 8 GiB VRAM + 9.1–11.1 GiB GTT at 131K | 32 GB box, 8 GB carve (intentionally fixed) | none |
+| Context | 131K verified | larger needs more VRAM than the carve | blocked by BIOS split |
+
+Why the wall is where it is:
+
+- **Decode is DRAM-bound.** Every weight stage already runs at 61–91 % of the 51.2 GB/s wire, and the
+  wire itself is the platform's 64-bit LPDDR5-6400 limit. The governor, power profile and UMA split
+  are deliberately left stock here.
+- **Prefill is compute-bound on 12 CUs with no cooperative matrix.** RDNA2 (`gfx1035`) cannot run
+  WMMA, so the RDNA3 cooperative-matrix shaders are off the table; Wave32 `dp4a` / FP32-FMA is the
+  ISA ceiling, and 2.20 TFLOPS useful is 65 % of the 3.38 TFLOPS FP32 peak.
+- **The two ideas that look like big levers do not pay here**: MoE hot-expert tiering can only touch
+  the 20.5 % of per-token traffic that is routed experts, and on an APU "VRAM → GTT → host" is one
+  DRAM pool; dGPU spill is PCIe-bound and unverified.
+
+### What would actually move it — and where you can beat us
+
+If you have an RDNA2 box (680M, 660M, 610M, Van Gogh, or a `gfx10` dGPU) and can improve any of these,
+please open an issue or PR with the protocol from
+[`docs/shifter-680m-performance.md`](docs/shifter-680m-performance.md) §6 (warmup + 3 reps, unique
+nonce, `cache_prompt: false`, `rings = 0`, `MODE2 = 0`) so it is comparable:
+
+1. **Find the `3.65bpw_h5` decode bug.** It loads (18.08 GiB, 15.3 s) and outputs incoherent text on
+   every prompt, while its files hash-match HF exactly; it is the only checkpoint combining 3-bit
+   experts with a 5-bit head. A layer-wise hidden-state diff or an exllamav3 cross-check would
+   attribute it. See `results/20261214-2105-shifter-680m-exl3-365-vs-417-loadtest.md` in the tuning
+   workspace.
+2. **Port a smaller Qwen4 model** (backlog E14): `Theunixroot/Qwen4-9B-A3B` has the same geometry but
+   48 experts; it needs an EXL3 quant, relaxing `experts == 256`, and a bounds mask in `topk.comp`.
+   That is the only realistic 16 GB path and would be roughly twice as fast as the 35B on 32 GB.
+3. **Add 2-bit expert kernels** (`exl3_gemv_2` / `exl3_gemm_2`): unlocks the 10–14 GiB community
+   quants and 16 GB boxes, but needs a new trellis tile geometry (`TILE_U32 = 8·BITS` is fixed for
+   3/4/5).
+4. **Long-context prefill** at 64K–128K, where `attn.core` grows to 48 % of the time — the one place
+   with double-digit headroom left.
+5. **dGPU measurements** for the `gfx10` parts: the validated traffic model predicts ≈72 tok/s
+   1-token / ≈158 MTP on a 16 GB card, but nothing has run on one.
+6. **Verify on RDNA3** (780M): the RDNA3 path is statically invariant (0 `Makefile` lines, 19/19 WMMA
+   shaders byte-identical) and `ENGINE_NO_WMMA=1` lets a 780M owner exercise the RDNA2 path, but no
+   RDNA3 silicon was available here.
+
+Already tried and measured — please don't re-spend the time: Phase 2 EXL3 GEMM tiling (`−2.7 %`
+`moe.gateup+down`, reverted), hot-expert tiering (bounded by 20.5 %), SHI4/SQ4 on RDNA2 (prefill
+GEMMs are WMMA-only).
+
 ## Models
 
 **Verified running here (Radeon 680M, measured):**

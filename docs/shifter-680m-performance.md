@@ -301,3 +301,11 @@ prefill / **27.31 tok/s** decode vs llama.cpp **155.0** / **17.81** on the deplo
 The two HTML outputs, screenshots, telemetry and the full caveat (quantization differs; this is
 not a pure engine A/B) are in
 [`../results/2026-12-13-binary-star-pi/`](../results/2026-12-13-binary-star-pi/).
+
+## 9. How close to the ceiling?
+
+Measured against the hardware limits, these numbers are within roughly **10–15 %** of what the
+680M can do: decode sits at 73 % of the 51.2 GB/s wire (37.4 GB/s, every weight stage 61–91 %),
+prefill at 79–86 % of the practical roofline. The per-axis table, the reasons the wall is where it
+is, and the open problems worth beating are in the README's
+["Ceiling on the 680M"](../README.md#ceiling-on-the-680m--how-much-is-left) section.
