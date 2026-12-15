@@ -1,6 +1,6 @@
 # Branches — `shifter-680m` and its upstream
 
-**Last verified:** 2026-12-14 (live `git ls-remote` + `gh pr list`)
+**Last verified:** 2026-12-15 (live `git fetch` + `scripts/upstream-watch.sh` + `gh pr list`)
 **Upstream:** [`busterwood/shifter-780m`](https://github.com/busterwood/shifter-780m)
 **Fork:** [`milkboyinchina/shifter-680m`](https://github.com/milkboyinchina/shifter-680m)
 
@@ -41,19 +41,22 @@ scripts below use.
 
 ### Upstream PRs that touch the same files (conflict watch)
 
-Measured 2026-12-14 against `origin/680m-upstream-pr`: of the 12 open upstream PRs from other
-contributors, **5 touch a file this fork also edits**. Only two actually conflict when merged
+Measured 2026-12-15 against `origin/680m-upstream-pr`: of the 14 open upstream PRs from other
+contributors, **6 touch a file this fork also edits**. Only two actually conflict when merged
 on top of the port — the rest merge cleanly despite overlapping files.
 
-| PR | Author | Files | Overlap with our surface | Merge with `680m-upstream-pr` |
+| PR | Author | Files | Overlap with our surface | Merge with `680m-upstream-pr` / fork `master` |
 |---|---|---:|---|---|
 | [#19](https://github.com/busterwood/shifter-780m/pull/19) `perf-kv-q8` | MikManenti | 14 | `src/model.cpp`, `src/qwen4.cpp`, `src/spec.cpp` | ❌ **conflicts in `src/qwen4.cpp`** |
 | [#25](https://github.com/busterwood/shifter-780m/pull/25) `fix/vit-submit-split` | luispabon | 3 | `src/vision.cpp` | ❌ **conflicts in `src/vision.cpp`** |
+| [#31](https://github.com/busterwood/shifter-780m/pull/31) `perf/exl3-load-speed` | crisco-13 | 7 | `src/qwen4.cpp`, `src/vk.cpp`, `src/vk.hpp` | ✅ clean on both (`4bafb03` on `master`) |
 | [#10](https://github.com/busterwood/shifter-780m/pull/10) `fix-sparse-gtt-fallback` | MikManenti | 2 | `src/vk.cpp`, `src/vk.hpp` | ✅ clean |
 | [#13](https://github.com/busterwood/shifter-780m/pull/13) `perf-dense-sq-decode` | MikManenti | 5 | `src/qwen4.cpp` | ✅ clean |
 | [#26](https://github.com/busterwood/shifter-780m/pull/26) `mtp-vocab-file` | MikManenti | 7 | `src/model.cpp`, `src/qwen4.cpp` | ✅ clean |
 
-The other seven open PRs (#12, #17, #20, #22, #23, #27, #28, #30) touch no file of ours.
+The other eight open PRs (#12, #17, #20, #22, #23, #27, #28, #30) touch no file of ours.
+**#27 was updated on 2026-12-15** (serve abort/preempt/rollback, +tests) and still does not
+touch engine files; it is complementary to #23 but textually conflicts with it in `serve.py`.
 
 Why the two hard ones matter:
 
@@ -61,10 +64,14 @@ Why the two hard ones matter:
   ViT encoder inside the `amdgpu` 2 s submission timeout. If it lands first, `95f62bc` needs a
   one-file rebase; the two fixes are complementary, not duplicates.
 - **#19** (opt-in Q8 KV cache) edits `qwen4.cpp` in the same verify/prefill region our port
-  touches. Expect a real rebase if either side moves.
+  touches. Its 272-byte rows are not implemented in our two RDNA2 FA shaders, so Q8 must stay
+  off until that port is done.
+- **#31** is load-path only and merges cleanly, but its 780M cold-load gain is unmeasured on
+  the K16; measure it rather than assuming the 75 → 42 s number transfers.
 
-Regenerate this table with `scripts/upstream-watch.sh`; it also reports `mergeable` and any
-existing `exp/pr-N` checkout.
+Full per-PR verdicts: `.agents/prs/upstream-overlap-review-2026-12-14.md` (original) and
+`.agents/prs/upstream-overlap-review-2026-12-15.md` (the #31/#27 delta). Regenerate the table
+with `scripts/upstream-watch.sh`; it also reports `mergeable` and any existing `exp/pr-N`.
 
 ---
 
@@ -74,11 +81,11 @@ Default branch: **`master`**.
 
 | Branch | Tip | Status |
 |---|---|---|
-| `master` | `ee9cf2b` | published (the local branch adds unpushed docs commits, see §3) |
-| `dev` | `ee9cf2b` | published, identical to `origin/master` |
-| `680m-upstream-pr` | `95f62bc` | published, **PR #29 head** |
-| `680m-vision-rdna2` | `d98afb1` | published, merged into `master` |
-| `680m-prefill-perf` | `d79e268` | published, merged into `master` |
+| `master` | `ba32cb5` | published, **current fork default** (44 ahead of upstream) |
+| `dev` | `ee9cf2b` | published, 29 commits behind `master` |
+| `680m-upstream-pr` | `95f62bc` | published, **PR #29 head** (code only) |
+| `680m-vision-rdna2` | `d98afb1` | published, ancestor of `master` |
+| `680m-prefill-perf` | `d79e268` | published, ancestor of `master` |
 | `680m-support` | `2a1fdbe` | published, **PR #11 head (closed)** — kept for reference, do not delete |
 
 `680m-prefill-rdna2` exists **locally only** (never pushed).
@@ -106,19 +113,20 @@ all seven non-`exp/*` branches are contained in `master` (none is a divergent li
    66f6fc6   docs: add Radeon 680M section at top of README
    b9f9ae8   docs: make the fork a 680M/RDNA2 front door
    e46ec68   results: add Pi binary-star demo
-   ee9cf2b   results: add full binary-star analysis and verdict                  ◀ dev, origin/dev, origin/master
-   …         unpushed docs tail (this PR-link fix, `BRANCHES.md`, and later edits)
+   ee9cf2b   results: add full binary-star analysis and verdict                  ◀ dev, origin/dev
+   …         29 docs/script/comment-only commits (BRANCHES, review scripts, docs)
+   ba32cb5   docs: reframe the stop note as an invitation to take it further    ◀ master, origin/master
 ```
 
-| Branch | Tip | Tracks | Ahead of upstream | Behind `origin/master` | Purpose / state |
+| Branch | Tip | Tracks | Ahead of upstream | Behind `master` | Purpose / state |
 |---|---|---|---:|---:|---|
-| `master` | `origin/master @ ee9cf2b` + unpushed docs commits | `origin/master` | 15 (published) | — | Default branch; fork front door + results. The local tail is docs-only — `git log --oneline origin/master..master`. |
-| `dev` | `ee9cf2b` | `origin/dev` | 15 | 0 | Integration copy of `master`; the user guide's clone instructions point here. Needs a fast-forward once `master` is pushed. |
-| `680m-upstream-pr` | `95f62bc` | `origin/680m-upstream-pr` | 9 | 6 | **PR #29 head.** Code only, branched from upstream `27a9eda`; never put fork docs on it. |
-| `680m-vision-rdna2` | `d98afb1` | `origin/680m-vision-rdna2` | 10 | 5 | Historical: vision + user guide. Content is in `master`; branch is reference only. |
-| `680m-prefill-perf` | `d79e268` | `origin/680m-prefill-perf` | 7 | 8 | Historical: FlashAttention milestone. Reference only. |
-| `680m-prefill-rdna2` | `c00eafb` | — (**local only**) | 5 | 10 | Historical: M3 prefill + hang fix. Reference only; push only if you want it public. |
-| `680m-support` | `2a1fdbe` | `origin/680m-support` | 3 | 12 | **PR #11 head, closed 2026-12-13.** Keep — do not delete; it is the link target in #11's history. |
+| `master` | `ba32cb5` | `origin/master` | 44 | — | Default branch; fork front door + RDNA2 port + results + review scripts. |
+| `dev` | `ee9cf2b` | `origin/dev` | 15 | 29 | Older integration copy; the user guide's clone step still points here. Fast-forward to `master` only when asked. |
+| `680m-upstream-pr` | `95f62bc` | `origin/680m-upstream-pr` | 9 | 35 | **PR #29 head.** Code only, branched from upstream `27a9eda`; never put fork docs on it. |
+| `680m-vision-rdna2` | `d98afb1` | `origin/680m-vision-rdna2` | 10 | 34 | Historical: vision + user guide. Content is in `master`; reference only. |
+| `680m-prefill-perf` | `d79e268` | `origin/680m-prefill-perf` | 7 | 37 | Historical: FlashAttention milestone. Reference only. |
+| `680m-prefill-rdna2` | `c00eafb` | — (**local only**) | 5 | 39 | Historical: M3 prefill + hang fix. Reference only; push only if you want it public. |
+| `680m-support` | `2a1fdbe` | `origin/680m-support` | 3 | 41 | **PR #11 head, closed 2026-12-13.** Keep — do not delete; it is the link target in #11's history. |
 
 "Ahead of upstream" = `git rev-list --count 27a9eda..<branch>`; "behind" is measured against the
 **published** `origin/master` so the local docs tail does not make the table churn. All
@@ -158,7 +166,8 @@ can be reviewed, built and A/B-tested without touching `master`, `dev` or
 | | |
 |---|---|
 | Namespace | `exp/pr-<N>` = upstream PR #N head. Local only, **never pushed**, safe to reset or delete. |
-| Current | 13 branches: `exp/pr-{10,12,13,17,19,20,22,23,25,26,27,28,30}` |
+| Current | 14 branches: `exp/pr-{10,12,13,17,19,20,22,23,25,26,27,28,30,31}` |
+| Adoption work | `exp/adopt-<N>` + `exp/integration-2026-12-15` are the separate measurement namespace in `.agents/plans/upstream-pr-adoption-2026-12-15.md`; base them on `master`, not on `exp/pr-N`. |
 | Create/refresh | `scripts/upstream-pr-test.sh N` |
 | Integration check | `scripts/upstream-pr-test.sh N --with-680m` — tries `exp/pr-N` + our port; reports conflicts and aborts the merge so the tree stays usable |
 | Compile only (no tests) | `scripts/upstream-pr-test.sh N --build` |
