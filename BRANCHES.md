@@ -96,7 +96,7 @@ Default branch: **`master`**.
 
 | Branch | Tip | Status |
 |---|---|---|
-| `master` | `29bc5d5` local / `ba32cb5` on `origin/master` | published, **current fork default** (two unpushed docs commits locally) |
+| `master` | `ba32cb5` on `origin/master` (+ unpushed docs commits) | published, **current fork default**; the local docs tail is unlisted and drifts — check `git status` |
 | `dev` | `ee9cf2b` | published, 29 commits behind `master` |
 | `680m-upstream-pr` | `95f62bc` | published, **merged PR #29 head** (code only) |
 | `680m-vision-rdna2` | `d98afb1` | published, ancestor of `master` |
@@ -140,13 +140,12 @@ non-`exp/*` branches are contained in `master`:
    ee9cf2b   results: add full binary-star analysis and verdict                  ◀ dev, origin/dev
    …         29 docs/script/comment-only commits (BRANCHES, review scripts, docs)
    ba32cb5   docs: reframe the stop note as an invitation to take it further     ◀ origin/master
-   917a1cb   docs: refresh BRANCHES for 2026-12-15
-   29bc5d5   docs: record PR #29 merged upstream (f40b67d)                       ◀ master (2 unpushed)
+   …         local docs-only commits (merge records, BRANCHES) — not published  ◀ master
 ```
 
 | Branch | Tip | Tracks | Ahead of `27a9eda` | Behind `origin/master` | Purpose / state |
 |---|---|---|---:|---:|---|
-| `master` | `29bc5d5` | `origin/master` (ahead 2) | 46 | — | Default branch; fork front door + RDNA2 port + results + review scripts. |
+| `master` | `ba32cb5` | `origin/master` (+ local docs) | 44 | — | Default branch; fork front door + RDNA2 port + results + review scripts. |
 | `dev` | `ee9cf2b` | `origin/dev` | 15 | 29 | Older integration copy; the user guide's clone step still points here. Fast-forward to `master` only when asked. |
 | `680m-upstream-pr` | `95f62bc` | `origin/680m-upstream-pr` | 9 | 35 | **Merged PR #29 head.** Code only, branched from `27a9eda`; never put fork docs on it. Now redundant with upstream `master`; keep for history. |
 | `680m-vision-rdna2` | `d98afb1` | `origin/680m-vision-rdna2` | 10 | 34 | Historical: vision + user guide. Content is in `master`; reference only. |
@@ -159,10 +158,11 @@ non-`exp/*` branches are contained in `master`:
 the **published** `origin/master` so the local docs tail does not make the table churn.
 
 **Fork vs merged upstream:** `git rev-list --left-right --count origin/master...upstream/master`
-is **35 / 54**, and `master...upstream/master` is **37 / 54** with the two local docs commits.
-The fork-only side is the entire `95f62bc..master` docs/results tail (the 9 port commits are
-shared); the upstream-only side is the other 13 PRs + the maintainer docs commits. So the
-fork is **ahead in documentation, behind in engine code**. Reconciling that is decision **D1**
+is **35 / 54**. The fork-only side is the entire `95f62bc..master` docs/results tail (the 9 port
+commits are shared); the upstream-only side is the other 13 PRs + the maintainer docs commits.
+Any local unpushed commit shifts the left number by one, which is why this table is anchored to
+`origin/master`. So the fork is **ahead in documentation, behind in engine code**. Reconciling
+that is decision **D1**
 in `.agents/plans/shifter-680m-upstream-merge-2026-12-16.md`; the recommended option is a new
 `sync/upstream-2026-12-16` branch cut from `upstream/master` with the fork docs re-applied, not
 a rebase of published `master`.
