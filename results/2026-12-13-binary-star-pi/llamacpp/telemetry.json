@@ -1,0 +1,212 @@
+{
+  "benchmark": "binary-star three.js HTML task",
+  "date": "2026-12-13",
+  "engine": "llama.cpp",
+  "model": "daslab-qwen4-35b-mtp (IQ3_XXS + ngram Q8_0)",
+  "engine_flags": "ctx 131072, batch/ubatch 512/512, KV q8_0, spec-draft-mtp depth 1, p-min 0.5",
+  "harness": "pi 1.8.0, --thinking high, no MCP/extensions/skills/context files",
+  "sampling": {
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "top_k": 20
+  },
+  "fresh_load": true,
+  "first_turn": {
+    "input": 2176,
+    "cache_read": 0,
+    "output": 2770,
+    "reasoning": 0,
+    "duration_s": 186.236,
+    "stop": "toolUse"
+  },
+  "wall_s": 974.73,
+  "turns": 8,
+  "totals": {
+    "input_fresh": 3587,
+    "cache_read": 102261,
+    "output": 16734,
+    "reasoning": 0,
+    "tps_output_only": 17.2533784515263
+  },
+  "server_calls": [
+    {
+      "task_id": 6,
+      "prompt_tokens": 2176,
+      "prompt_eval_ms": 14035.06,
+      "pp_tok_s": 155.04,
+      "output_tokens": 2770,
+      "eval_ms": 172049.81,
+      "tg_tok_s": 16.1,
+      "acceptance": 0.82272,
+      "accepted": 1072,
+      "generated": 1303
+    },
+    {
+      "task_id": 1711,
+      "prompt_tokens": 14,
+      "prompt_eval_ms": 656.6,
+      "pp_tok_s": 21.32,
+      "output_tokens": 7450,
+      "eval_ms": 399477.15,
+      "tg_tok_s": 18.65,
+      "acceptance": 0.96481,
+      "accepted": 3619,
+      "generated": 3751
+    },
+    {
+      "task_id": 5545,
+      "prompt_tokens": 57,
+      "prompt_eval_ms": 1079.82,
+      "pp_tok_s": 52.79,
+      "output_tokens": 1245,
+      "eval_ms": 67924.7,
+      "tg_tok_s": 18.33,
+      "acceptance": 0.96795,
+      "accepted": 604,
+      "generated": 624
+    },
+    {
+      "task_id": 6189,
+      "prompt_tokens": 204,
+      "prompt_eval_ms": 2391.72,
+      "pp_tok_s": 85.29,
+      "output_tokens": 1193,
+      "eval_ms": 63661.76,
+      "tg_tok_s": 18.74,
+      "acceptance": 0.99497,
+      "accepted": 593,
+      "generated": 596
+    },
+    {
+      "task_id": 6791,
+      "prompt_tokens": 391,
+      "prompt_eval_ms": 3539.07,
+      "pp_tok_s": 110.48,
+      "output_tokens": 1959,
+      "eval_ms": 116488.88,
+      "tg_tok_s": 16.82,
+      "acceptance": 0.91235,
+      "accepted": 864,
+      "generated": 947
+    },
+    {
+      "task_id": 7889,
+      "prompt_tokens": 251,
+      "prompt_eval_ms": 2558.58,
+      "pp_tok_s": 98.1,
+      "output_tokens": 1441,
+      "eval_ms": 79187.8,
+      "tg_tok_s": 18.2,
+      "acceptance": 0.9779,
+      "accepted": 708,
+      "generated": 724
+    },
+    {
+      "task_id": 8625,
+      "prompt_tokens": 63,
+      "prompt_eval_ms": 1142.22,
+      "pp_tok_s": 55.16,
+      "output_tokens": 265,
+      "eval_ms": 15627.86,
+      "tg_tok_s": 16.96,
+      "acceptance": 0.91538,
+      "accepted": 119,
+      "generated": 130
+    },
+    {
+      "task_id": 8773,
+      "prompt_tokens": 431,
+      "prompt_eval_ms": 4390.04,
+      "pp_tok_s": 98.18,
+      "output_tokens": 411,
+      "eval_ms": 25148.29,
+      "tg_tok_s": 16.34,
+      "acceptance": 0.85437,
+      "accepted": 176,
+      "generated": 206
+    }
+  ],
+  "server_totals": {
+    "output_tokens": 16734,
+    "eval_ms": 939566.25,
+    "tg_tok_s": 17.81
+  },
+  "memory_peak_mb": {
+    "gtt": 8905,
+    "vram": 8183
+  },
+  "html": {
+    "file": "response.html",
+    "bytes": 22246,
+    "sha256": "f4a6edd1089040b289c5a322dc1902631541c4288c4748e3444ef1007d6bd2e4"
+  },
+  "prompt": {
+    "canonical_file": "../prompt.txt",
+    "canonical_bytes": 10569,
+    "run_copy_bytes": 10599,
+    "run_copy_md5": "cce73d8880c07fecf1b81131b311618b",
+    "delivered_matches_run_copy": true
+  },
+  "eval": {
+    "checks": {
+      "has_canvas": true,
+      "canvas_count": 1,
+      "title": "Binary-Star Orbital Sandbox",
+      "canvas": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 720,
+        "cw": 1280,
+        "ch": 720
+      },
+      "dpr": 1,
+      "no_page_scroll": true,
+      "resources": [
+        "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+        "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/controls/OrbitControls.js",
+        "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/EffectComposer.js",
+        "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/RenderPass.js",
+        "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/UnrealBloomPass.js",
+        "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/OutputPass.js",
+        "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/shaders/CopyShader.js",
+        "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/ShaderPass.js",
+        "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/MaskPass.js",
+        "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/Pass.js",
+        "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/shaders/LuminosityHighPassShader.js",
+        "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/shaders/OutputShader.js"
+      ],
+      "animation_changed": true,
+      "initial_screenshot_bytes": 381141,
+      "fps": 5.611409866729016,
+      "space_changes_hud": false,
+      "drag_spawned": false,
+      "shift_drag_spawned": false,
+      "three_loaded": true,
+      "zero_console_errors": false,
+      "zero_page_errors": true,
+      "zero_request_failures": true,
+      "finite_drift": true,
+      "small_drift": true,
+      "bodies_ok": false,
+      "full_window_canvas": true,
+      "playable": true,
+      "webgl_renderer": "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)"
+    },
+    "hud_final": {
+      "bodies": 2,
+      "disk": 0,
+      "total_bodies": 2,
+      "energy": -9.975,
+      "drift_pct": 0,
+      "speed": 1,
+      "paused": false
+    },
+    "console_errors": [
+      "Failed to load resource: the server responded with a status of 404 (Not Found)"
+    ],
+    "page_errors": [],
+    "request_failures": [],
+    "note": "Stock evaluator reports false negatives for paused state, body count and comet spawn because the HUD updates every 0.2 s and says \"2 massive + 200 disk\". See manual-control-check.txt and screenshot-after-comet.png."
+  }
+}

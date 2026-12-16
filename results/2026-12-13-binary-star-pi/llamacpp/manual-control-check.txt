@@ -1,0 +1,31 @@
+CONSOLE Failed to load resource: the server responded with a status of 404 (Not Found)
+initial {
+  status: 'running',
+  energy: '-9.975e+3',
+  speed: '1.00x',
+  bodies: '2 massive + 200 disk'
+}
+after space (pause) {
+  status: 'PAUSED',
+  energy: '-9.975e+3',
+  speed: '1.00x',
+  bodies: '2 massive + 200 disk'
+}
+after space (resume) {
+  status: 'running',
+  energy: '-9.975e+3',
+  speed: '1.00x',
+  bodies: '2 massive + 200 disk'
+}
+after + (speed) {
+  status: 'running',
+  energy: '-9.975e+3',
+  speed: '1.50x',
+  bodies: '2 massive + 200 disk'
+}
+after - (speed) {
+  status: 'running',
+  energy: '-9.975e+3',
+  speed: '1.00x',
+  bodies: '2 massive + 200 disk'
+}

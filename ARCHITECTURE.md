@@ -1,3 +1,6 @@
+> [!NOTE]
+> This document describes the **upstream Radeon 780M (RDNA3)** engine. For this fork's Radeon 680M (RDNA2) additions, see [`docs/shifter-680m-architecture.md`](docs/shifter-680m-architecture.md).
+
 # Shared Engine Architecture (RDNA3 Pure Vulkan)
 
 Shared pure-Vulkan execution internals across all supported models on **AMD Radeon 780M (`gfx1103`, Zen 4 / Mesa RADV)**.

@@ -1,3 +1,6 @@
+> [!NOTE]
+> This document reports **upstream Radeon 780M (RDNA3)** results on a Ryzen 7 8745HS. For this fork's Radeon 680M (RDNA2) results, see [`docs/shifter-680m-performance.md`](docs/shifter-680m-performance.md).
+
 # Performance (Radeon 780M, Ryzen 7 8745HS, RADV, current numbers only)
 
 Same machine, same model. Baseline: llama.cpp Vulkan build (`llama-bench -ngl 99 -fa 1`)

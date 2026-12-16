@@ -1,0 +1,178 @@
+{
+  "benchmark": "binary-star three.js HTML task",
+  "date": "2026-12-13",
+  "engine": "shifter-680m",
+  "model": "qwen4-exl3-3.17bpw (EXL3 3.17bpw + IQ4_NL engram)",
+  "engine_flags": "--capacity 131072 --spec-k 4 --mtp-vocab 65536",
+  "harness": "pi 1.8.0, --thinking high, no MCP/extensions/skills/context files",
+  "sampling": {
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "top_k": 20
+  },
+  "fresh_load": true,
+  "first_turn": {
+    "input": 2173,
+    "cache_read": 0,
+    "output": 4868,
+    "reasoning": 4806,
+    "duration_s": 226.418,
+    "stop": "toolUse"
+  },
+  "wall_s": 556.89,
+  "turns": 5,
+  "totals": {
+    "input_fresh": 2319,
+    "cache_read": 55020,
+    "output": 14941,
+    "reasoning": 5193,
+    "tps_output_only": 26.869595868042065
+  },
+  "server_calls": [
+    {
+      "prompt_tokens": 2173,
+      "prefilled": 2173,
+      "prefill_s": 5.65,
+      "cache": "miss",
+      "pp_tok_s": 384.6,
+      "output_tokens": 4868,
+      "decode_s": 220.34,
+      "tg_tok_s": 22.1,
+      "spec_per_round": 2.55,
+      "spec_accepted": 2959,
+      "spec_drafted": 5240
+    },
+    {
+      "prompt_tokens": 7056,
+      "prefilled": 15,
+      "prefill_s": 0.58,
+      "cache": "live@7041",
+      "pp_tok_s": 25.86,
+      "output_tokens": 7966,
+      "decode_s": 253.52,
+      "tg_tok_s": 31.4,
+      "spec_per_round": 4.18,
+      "spec_accepted": 6058,
+      "spec_drafted": 7373
+    },
+    {
+      "prompt_tokens": 15077,
+      "prefilled": 55,
+      "prefill_s": 0.75,
+      "cache": "live@15022",
+      "pp_tok_s": 73.33,
+      "output_tokens": 1270,
+      "decode_s": 38.96,
+      "tg_tok_s": 32.6,
+      "spec_per_round": 4.36,
+      "spec_accepted": 979,
+      "spec_drafted": 1101
+    },
+    {
+      "prompt_tokens": 16408,
+      "prefilled": 61,
+      "prefill_s": 0.74,
+      "cache": "live@16347",
+      "pp_tok_s": 82.43,
+      "output_tokens": 202,
+      "decode_s": 7.36,
+      "tg_tok_s": 27.5,
+      "spec_per_round": 3.48,
+      "spec_accepted": 144,
+      "spec_drafted": 205
+    },
+    {
+      "prompt_tokens": 16625,
+      "prefilled": 15,
+      "prefill_s": 0.49,
+      "cache": "live@16610",
+      "pp_tok_s": 30.61,
+      "output_tokens": 635,
+      "decode_s": 26.85,
+      "tg_tok_s": 23.6,
+      "spec_per_round": 2.9,
+      "spec_accepted": 416,
+      "spec_drafted": 697
+    }
+  ],
+  "server_totals": {
+    "output_tokens": 14941,
+    "decode_s": 547.03,
+    "tg_tok_s": 27.31
+  },
+  "memory_peak_mb": {
+    "gtt": 9822,
+    "vram": 8026
+  },
+  "html": {
+    "file": "response.html",
+    "bytes": 21315,
+    "sha256": "eb152f5b4306c12017de7c5c9bfd4e838c282de8f55a0bba9cbb34bc203afb92"
+  },
+  "prompt": {
+    "canonical_file": "../prompt.txt",
+    "canonical_bytes": 10569,
+    "run_copy_bytes": 10595,
+    "run_copy_md5": "694b23354dc8f72b4efdcc1424e2fb16",
+    "delivered_matches_run_copy": true
+  },
+  "eval": {
+    "checks": {
+      "has_canvas": true,
+      "canvas_count": 1,
+      "title": "Binary-Star Orbital Sandbox",
+      "canvas": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 720,
+        "cw": 1280,
+        "ch": 720
+      },
+      "dpr": 1,
+      "no_page_scroll": true,
+      "resources": [
+        "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+        "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/controls/OrbitControls.js",
+        "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/RenderPass.js",
+        "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/EffectComposer.js",
+        "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/UnrealBloomPass.js",
+        "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/Pass.js",
+        "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/shaders/CopyShader.js",
+        "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/shaders/LuminosityHighPassShader.js",
+        "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/ShaderPass.js",
+        "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/MaskPass.js"
+      ],
+      "animation_changed": true,
+      "initial_screenshot_bytes": 130595,
+      "fps": 5.232862375734356,
+      "space_changes_hud": true,
+      "drag_spawned": false,
+      "shift_drag_spawned": true,
+      "three_loaded": true,
+      "zero_console_errors": false,
+      "zero_page_errors": true,
+      "zero_request_failures": true,
+      "finite_drift": true,
+      "small_drift": true,
+      "bodies_ok": true,
+      "full_window_canvas": true,
+      "playable": true,
+      "webgl_renderer": "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)"
+    },
+    "hud_final": {
+      "bodies": 204,
+      "disk": 0,
+      "total_bodies": 204,
+      "energy": 1569.25,
+      "drift_pct": 0.0023,
+      "speed": 1,
+      "paused": false
+    },
+    "console_errors": [
+      "Failed to load resource: the server responded with a status of 404 (Not Found)"
+    ],
+    "page_errors": [],
+    "request_failures": []
+  }
+}

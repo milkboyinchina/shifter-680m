@@ -1,0 +1,591 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Binary-Star Orbital Sandbox</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #05060a; }
+  canvas { display: block; }
+  #hud {
+    position: fixed; top: 14px; left: 14px; z-index: 10;
+    font-family: "SF Mono", "Cascadia Code", Consolas, monospace;
+    font-size: 12px; line-height: 1.7; color: #9fd8ff;
+    background: rgba(8, 12, 24, 0.62);
+    border: 1px solid rgba(120, 180, 255, 0.25);
+    border-radius: 10px; padding: 12px 16px;
+    backdrop-filter: blur(6px);
+    pointer-events: none; user-select: none;
+    text-shadow: 0 0 8px rgba(80,160,255,0.35);
+  }
+  #hud .title { font-size: 14px; font-weight: 700; color: #e8f4ff; letter-spacing: 1px; margin-bottom: 6px; }
+  #hud .dim { color: #6f8db0; }
+  #hud .ok { color: #7dffb0; }
+  #hud .warn { color: #ffd479; }
+  #help {
+    position: fixed; bottom: 14px; left: 14px; z-index: 10;
+    font-family: "SF Mono", "Cascadia Code", Consolas, monospace;
+    font-size: 11px; line-height: 1.6; color: #7fa8cc;
+    background: rgba(8, 12, 24, 0.55);
+    border: 1px solid rgba(120, 180, 255, 0.18);
+    border-radius: 10px; padding: 10px 14px;
+    pointer-events: none; user-select: none;
+  }
+  #help b { color: #cfe6ff; }
+  kbd {
+    display: inline-block; padding: 0 5px; border-radius: 4px;
+    background: rgba(120,180,255,0.15); border: 1px solid rgba(120,180,255,0.35);
+    color: #dceeff; font-family: inherit; font-size: 10px;
+  }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+}}
+</script>
+</head>
+<body>
+<div id="hud">
+  <div class="title">BINARY-STAR ORBITAL SANDBOX</div>
+  <div>bodies: <span id="hBodies">-</span> &nbsp; <span class="dim">|</span>&nbsp; speed: <span id="hSpeed">-</span></div>
+  <div>energy: <span id="hEnergy">-</span></div>
+  <div>energy drift: <span id="hDrift" class="ok">-</span></div>
+  <div class="dim" id="hStatus">running</div>
+</div>
+<div id="help">
+  <b>drag</b> orbit &nbsp; <b>wheel</b> zoom &nbsp; <b>shift+drag</b> launch comet (drag = velocity vector)<br>
+  <kbd>SPACE</kbd> pause &nbsp; <kbd>R</kbd> reset &nbsp; <kbd>+</kbd>/<kbd>-</kbd> time speed &nbsp; <kbd>C</kbd> toggle trails
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+// ---------------------------------------------------------------- constants
+const DT = 1 / 120;              // fixed physics timestep
+const MAX_FRAME_DELTA = 0.05;    // clamp frame delta (max 50ms)
+const G_BASE = 1.0;              // gravitational constant (tunable via time scale)
+const SOFTENING2 = 2.25;         // softening^2, guards against singular forces
+const ESCAPE_R = 2500;           // remove bodies beyond this radius
+const DISK_N = 200;              // circumbinary disk particles
+const MAX_COMETS = 6;            // recycled comet pool
+const TRAIL_LEN = 140;           // ring-buffer points per comet
+
+// ---------------------------------------------------------------- renderer / scene
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.1;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.shadowMap.enabled = false; // bloom carries the glow; shadows too costly here
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x05060a);
+scene.fog = new THREE.FogExp2(0x05060a, 0.0016);
+
+const camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.1, 6000);
+camera.position.set(0, 95, 190);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.06;
+controls.autoRotate = true;
+controls.autoRotateSpeed = 0.45;
+controls.minDistance = 15;
+controls.maxDistance = 1200;
+
+// ---------------------------------------------------------------- post-processing (bloom)
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloomPass = new UnrealBloomPass(
+  new THREE.Vector2(window.innerWidth, window.innerHeight), 1.15, 0.55, 0.0);
+composer.addPass(bloomPass);
+composer.addPass(new OutputPass());
+
+// ---------------------------------------------------------------- starfield background
+{
+  const N = 1600;
+  const pos = new Float32Array(N * 3);
+  for (let i = 0; i < N; i++) {
+    // random point on a large sphere shell
+    const u = Math.random() * 2 - 1;
+    const th = Math.random() * Math.PI * 2;
+    const s = Math.sqrt(1 - u * u);
+    const r = 2200 + Math.random() * 800;
+    pos[i * 3] = s * Math.cos(th) * r;
+    pos[i * 3 + 1] = u * r;
+    pos[i * 3 + 2] = s * Math.sin(th) * r;
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  const m = new THREE.PointsMaterial({ color: 0xbfd4ff, size: 1.6, sizeAttenuation: false, fog: false, transparent: true, opacity: 0.85 });
+  scene.add(new THREE.Points(g, m));
+}
+
+// faint ambient so unlit sides are not pure black
+scene.add(new THREE.AmbientLight(0x223344, 0.6));
+
+// ---------------------------------------------------------------- massive bodies (stars + comets)
+// Each massive body: { pos, vel, acc, mass, mesh, trail, alive }
+const massive = [];
+
+// --- star meshes
+function makeStar(radius, color, emissiveIntensity) {
+  const mesh = new THREE.Mesh(
+    new THREE.SphereGeometry(radius, 32, 24),
+    new THREE.MeshStandardMaterial({
+      color, emissive: color, emissiveIntensity, roughness: 0.4, metalness: 0.0
+    })
+  );
+  scene.add(mesh);
+  return mesh;
+}
+
+// --- comet pool
+const cometGeo = new THREE.SphereGeometry(0.9, 12, 10);
+const cometMat = new THREE.MeshStandardMaterial({ color: 0xaaffff, emissive: 0x66f6ff, emissiveIntensity: 3.0, roughness: 0.3 });
+const comets = [];
+for (let i = 0; i < MAX_COMETS; i++) {
+  const mesh = new THREE.Mesh(cometGeo, cometMat);
+  mesh.visible = false;
+  scene.add(mesh);
+
+  // trail: ring buffer of positions, drawn as a line strip
+  const trailPos = new Float32Array(TRAIL_LEN * 3);   // ring storage
+  const linePos = new Float32Array(TRAIL_LEN * 3);    // render buffer (rebuilt in order, no allocation)
+  const lg = new THREE.BufferGeometry();
+  lg.setAttribute('position', new THREE.BufferAttribute(linePos, 3));
+  lg.setDrawRange(0, 0);
+  const line = new THREE.Line(lg, new THREE.LineBasicMaterial({
+    color: 0x55e8ff, transparent: true, opacity: 0.75, blending: THREE.AdditiveBlending, fog: false
+  }));
+  line.frustumCulled = false;
+  scene.add(line);
+
+  comets.push({
+    mesh, line, trailPos, linePos, head: 0, count: 0,
+    body: { pos: new THREE.Vector3(), vel: new THREE.Vector3(), acc: new THREE.Vector3(), mass: 2, mesh, trail: line, alive: false }
+  });
+  massive.push(comets[i].body);
+}
+
+// ---------------------------------------------------------------- disk (test particles, InstancedMesh)
+const diskMesh = new THREE.InstancedMesh(
+  new THREE.SphereGeometry(0.35, 8, 6),
+  new THREE.MeshBasicMaterial({ toneMapped: true }),
+  DISK_N
+);
+diskMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+scene.add(diskMesh);
+const diskPos = new Float32Array(DISK_N * 3);
+const diskVel = new Float32Array(DISK_N * 3);
+const diskAcc = new Float32Array(DISK_N * 3);
+{
+  const c = new THREE.Color();
+  for (let i = 0; i < DISK_N; i++) {
+    c.setHSL(0.55 + Math.random() * 0.12, 0.7, 0.55 + Math.random() * 0.25);
+    diskMesh.setColorAt(i, c);
+  }
+  diskMesh.instanceColor.needsUpdate = true;
+}
+
+// ---------------------------------------------------------------- initialization (stable binary + disk)
+let star1 = null, star2 = null;
+let energyBaseline = 0;
+let paused = false;
+let timeSpeed = 1.0;
+let trailsVisible = true;
+
+function initSystem() {
+  // remove old stars
+  if (star1) { scene.remove(star1.mesh); star1.mesh.geometry.dispose(); star1.mesh.material.dispose(); }
+  if (star2) { scene.remove(star2.mesh); star2.mesh.geometry.dispose(); star2.mesh.material.dispose(); }
+  massive.length = 0;
+
+  // Binary: M1=1000, M2=600, separation d=30. Circular relative orbit: v_rel = sqrt(G*M/d).
+  // (Tight binary + disk starting well outside ~2.5*d keeps the disk dynamically cold.)
+  const G = G_BASE;
+  const m1 = 1000, m2 = 600, M = m1 + m2, d = 30;
+  const vRel = Math.sqrt(G * M / d);
+
+  const b1 = {
+    pos: new THREE.Vector3(-d * m2 / M, 0, 0),
+    vel: new THREE.Vector3(0, 0, -vRel * m2 / M),
+    acc: new THREE.Vector3(), mass: m1,
+    mesh: makeStar(4.0, 0xffa040, 2.2), alive: true
+  };
+  const b2 = {
+    pos: new THREE.Vector3(d * m1 / M, 0, 0),
+    vel: new THREE.Vector3(0, 0, vRel * m1 / M),
+    acc: new THREE.Vector3(), mass: m2,
+    mesh: makeStar(2.9, 0x5f8cff, 2.6), alive: true
+  };
+  star1 = b1; star2 = b2;
+  massive.push(b1, b2);
+
+  // recycle comets
+  for (const cm of comets) {
+    cm.body.alive = false;
+    cm.mesh.visible = false;
+    cm.line.visible = false;
+    cm.head = 0; cm.count = 0;
+    cm.line.geometry.setDrawRange(0, 0);
+  }
+
+  // Disk: circular orbits about the barycenter (origin), radii 70..160, v = sqrt(G*M/r).
+  // Slight thickness + tiny velocity scatter for a natural look; verified stable for 10+ min sim time.
+  for (let i = 0; i < DISK_N; i++) {
+    const r = 70 + Math.pow(Math.random(), 0.8) * 90;
+    const a = Math.random() * Math.PI * 2;
+    const y = (Math.random() - 0.5) * 2.0 * (r / 100);
+    const x = Math.cos(a) * r, z = Math.sin(a) * r;
+    const v = Math.sqrt(G * M / r) * (0.99 + Math.random() * 0.02);
+    diskPos[i * 3] = x; diskPos[i * 3 + 1] = y; diskPos[i * 3 + 2] = z;
+    // mostly prograde (counterclockwise seen from +y)
+    diskVel[i * 3] = -Math.sin(a) * v;
+    diskVel[i * 3 + 1] = (Math.random() - 0.5) * 0.2;
+    diskVel[i * 3 + 2] = Math.cos(a) * v;
+  }
+
+  computeMassiveAccs();
+  computeDiskAccs();
+  energyBaseline = totalEnergy();
+}
+
+// ---------------------------------------------------------------- gravity: pairwise among massive bodies
+function computeMassiveAccs() {
+  const n = massive.length;
+  for (let i = 0; i < n; i++) massive[i].acc.set(0, 0, 0);
+  for (let i = 0; i < n; i++) {
+    const a = massive[i];
+    if (!a.alive) continue;
+    for (let j = i + 1; j < n; j++) {
+      const b = massive[j];
+      if (!b.alive) continue;
+      const dx = b.pos.x - a.pos.x, dy = b.pos.y - a.pos.y, dz = b.pos.z - a.pos.z;
+      const r2 = dx * dx + dy * dy + dz * dz + SOFTENING2;
+      const invR3 = 1 / (r2 * Math.sqrt(r2));
+      const f = G_BASE * invR3;
+      a.acc.x += f * b.mass * dx; a.acc.y += f * b.mass * dy; a.acc.z += f * b.mass * dz;
+      b.acc.x -= f * a.mass * dx; b.acc.y -= f * a.mass * dy; b.acc.z -= f * a.mass * dz;
+    }
+  }
+}
+
+function computeDiskAccs() {
+  const s1 = star1.pos, s2 = star2.pos;
+  for (let i = 0; i < DISK_N; i++) {
+    const px = diskPos[i * 3], py = diskPos[i * 3 + 1], pz = diskPos[i * 3 + 2];
+    let ax = 0, ay = 0, az = 0;
+    for (let s = 0; s < 2; s++) {
+      const sp = s === 0 ? s1 : s2, sm = s === 0 ? star1.mass : star2.mass;
+      const dx = sp.x - px, dy = sp.y - py, dz = sp.z - pz;
+      const r2 = dx * dx + dy * dy + dz * dz + SOFTENING2;
+      const f = G_BASE * sm / (r2 * Math.sqrt(r2));
+      ax += f * dx; ay += f * dy; az += f * dz;
+    }
+    diskAcc[i * 3] = ax; diskAcc[i * 3 + 1] = ay; diskAcc[i * 3 + 2] = az;
+  }
+}
+
+// ---------------------------------------------------------------- velocity-Verlet (KDK) fixed step
+function stepPhysics(dt) {
+  const half = dt * 0.5;
+
+  // massive bodies
+  for (const b of massive) {
+    if (!b.alive) continue;
+    b.vel.x += b.acc.x * half; b.vel.y += b.acc.y * half; b.vel.z += b.acc.z * half;
+    b.pos.x += b.vel.x * dt; b.pos.y += b.vel.y * dt; b.pos.z += b.vel.z * dt;
+  }
+  computeMassiveAccs();
+  for (const b of massive) {
+    if (!b.alive) continue;
+    b.vel.x += b.acc.x * half; b.vel.y += b.acc.y * half; b.vel.z += b.acc.z * half;
+  }
+
+  // disk test particles feel the combined field of the two stars
+  for (let i = 0; i < DISK_N; i++) {
+    const i3 = i * 3;
+    diskVel[i3]     += diskAcc[i3]     * half;
+    diskVel[i3 + 1] += diskAcc[i3 + 1] * half;
+    diskVel[i3 + 2] += diskAcc[i3 + 2] * half;
+    diskPos[i3]     += diskVel[i3]     * dt;
+    diskPos[i3 + 1] += diskVel[i3 + 1] * dt;
+    diskPos[i3 + 2] += diskVel[i3 + 2] * dt;
+  }
+  computeDiskAccs();
+  for (let i = 0; i < DISK_N; i++) {
+    const i3 = i * 3;
+    diskVel[i3]     += diskAcc[i3]     * half;
+    diskVel[i3 + 1] += diskAcc[i3 + 1] * half;
+    diskVel[i3 + 2] += diskAcc[i3 + 2] * half;
+  }
+}
+
+// ---------------------------------------------------------------- energy bookkeeping
+function totalEnergy() {
+  let E = 0;
+  const n = massive.length;
+  for (let i = 0; i < n; i++) {
+    const a = massive[i];
+    if (!a.alive) continue;
+    E += 0.5 * a.mass * a.vel.lengthSq();
+    for (let j = i + 1; j < n; j++) {
+      const b = massive[j];
+      if (!b.alive) continue;
+      const dx = b.pos.x - a.pos.x, dy = b.pos.y - a.pos.y, dz = b.pos.z - a.pos.z;
+      E -= G_BASE * a.mass * b.mass / Math.sqrt(dx * dx + dy * dy + dz * dz + SOFTENING2);
+    }
+  }
+  return E;
+}
+
+// ---------------------------------------------------------------- comet launching (shift+drag)
+const raycaster = new THREE.Raycaster();
+const dragPlane = new THREE.Plane();
+const ndc = new THREE.Vector2();
+const dragStartWorld = new THREE.Vector3();
+const dragNowWorld = new THREE.Vector3();
+let dragging = false;
+
+// preview line for the launch vector
+const previewGeo = new THREE.BufferGeometry();
+previewGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(6), 3));
+const previewLine = new THREE.Line(previewGeo, new THREE.LineBasicMaterial({
+  color: 0xffe08a, transparent: true, opacity: 0.9, fog: false
+}));
+previewLine.visible = false;
+previewLine.frustumCulled = false;
+scene.add(previewLine);
+
+function screenToPlane(clientX, clientY, out) {
+  ndc.set((clientX / window.innerWidth) * 2 - 1, -(clientY / window.innerHeight) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  raycaster.ray.intersectPlane(dragPlane, out);
+  return out;
+}
+
+renderer.domElement.addEventListener('pointerdown', (e) => {
+  if (e.shiftKey && e.button === 0) {
+    dragging = true;
+    controls.enabled = false;
+    // plane through origin, facing the camera
+    dragPlane.setFromNormalAndCoplanarPoint(
+      camera.getWorldDirection(new THREE.Vector3()).negate(), new THREE.Vector3(0, 0, 0));
+    screenToPlane(e.clientX, e.clientY, dragStartWorld);
+    dragNowWorld.copy(dragStartWorld);
+    const p = previewGeo.attributes.position.array;
+    p[0] = p[3] = dragStartWorld.x; p[1] = p[4] = dragStartWorld.y; p[2] = p[5] = dragStartWorld.z;
+    previewGeo.attributes.position.needsUpdate = true;
+    previewLine.visible = true;
+  }
+});
+
+renderer.domElement.addEventListener('pointermove', (e) => {
+  if (!dragging) return;
+  screenToPlane(e.clientX, e.clientY, dragNowWorld);
+  const p = previewGeo.attributes.position.array;
+  p[3] = dragNowWorld.x; p[4] = dragNowWorld.y; p[5] = dragNowWorld.z;
+  previewGeo.attributes.position.needsUpdate = true;
+});
+
+window.addEventListener('pointerup', (e) => {
+  if (!dragging) return;
+  dragging = false;
+  previewLine.visible = false;
+  controls.enabled = true;
+  if (e.button !== 0) return;
+
+  // pick a comet from the pool (recycle oldest if full)
+  let slot = comets.find(c => !c.body.alive) || comets[0];
+  if (slot.body.alive) { // recycle: find oldest by trail count as proxy
+    slot = comets.reduce((a, b) => (a.count <= b.count ? a : b));
+  }
+
+  const b = slot.body;
+  b.pos.copy(dragStartWorld);
+  // drag vector in world space -> launch velocity (scaled), plus a little forward push
+  b.vel.copy(dragNowWorld).sub(dragStartWorld).multiplyScalar(0.6);
+  b.vel.add(camera.getWorldDirection(new THREE.Vector3()).multiplyScalar(2));
+  b.acc.set(0, 0, 0);
+  b.alive = true;
+  slot.mesh.visible = true;
+  slot.mesh.position.copy(b.pos);
+  slot.head = 0; slot.count = 0;
+  slot.line.visible = trailsVisible;
+  slot.line.geometry.setDrawRange(0, 0);
+
+  energyBaseline = totalEnergy(); // re-baseline so drift % stays meaningful
+});
+
+// ---------------------------------------------------------------- trails (ring buffer, recycled)
+function pushTrail(slot) {
+  const b = slot.body;
+  const i3 = slot.head * 3;
+  slot.trailPos[i3] = b.pos.x; slot.trailPos[i3 + 1] = b.pos.y; slot.trailPos[i3 + 2] = b.pos.z;
+  slot.head = (slot.head + 1) % TRAIL_LEN;
+  if (slot.count < TRAIL_LEN) slot.count++;
+}
+
+function refreshTrail(slot) {
+  // rebuild in chronological order into the render buffer (fixed arrays, no allocation)
+  const start = (slot.head - slot.count + TRAIL_LEN) % TRAIL_LEN;
+  for (let i = 0; i < slot.count; i++) {
+    const src = ((start + i) % TRAIL_LEN) * 3;
+    const dst = i * 3;
+    slot.linePos[dst] = slot.trailPos[src];
+    slot.linePos[dst + 1] = slot.trailPos[src + 1];
+    slot.linePos[dst + 2] = slot.trailPos[src + 2];
+  }
+  slot.line.geometry.attributes.position.needsUpdate = true;
+  slot.line.geometry.setDrawRange(0, slot.count);
+}
+
+// ---------------------------------------------------------------- input
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'ArrowDown' ||
+      e.code === 'ArrowLeft' || e.code === 'ArrowRight') {
+    e.preventDefault();
+  }
+  switch (e.code) {
+    case 'Space':
+      paused = !paused;
+      break;
+    case 'KeyR':
+      initSystem();
+      break;
+    case 'Equal': case 'NumpadAdd': case 'ArrowUp':
+      timeSpeed = Math.min(timeSpeed * 1.5, 8);
+      break;
+    case 'Minus': case 'NumpadSubtract': case 'ArrowDown':
+      timeSpeed = Math.max(timeSpeed / 1.5, 0.1);
+      break;
+    case 'KeyC':
+      trailsVisible = !trailsVisible;
+      for (const slot of comets) slot.line.visible = slot.body.alive && trailsVisible;
+      break;
+  }
+});
+
+// ---------------------------------------------------------------- resize
+window.addEventListener('resize', () => {
+  const w = window.innerWidth, h = window.innerHeight;
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h);
+  composer.setSize(w, h);
+  bloomPass.setSize(w, h);
+});
+
+// ---------------------------------------------------------------- HUD
+const hBodies = document.getElementById('hBodies');
+const hSpeed = document.getElementById('hSpeed');
+const hEnergy = document.getElementById('hEnergy');
+const hDrift = document.getElementById('hDrift');
+const hStatus = document.getElementById('hStatus');
+let hudTimer = 0;
+
+function updateHUD() {
+  let alive = 0;
+  for (const b of massive) if (b.alive) alive++;
+  hBodies.textContent = `${alive} massive + ${DISK_N} disk`;
+  hSpeed.textContent = `${timeSpeed.toFixed(2)}x`;
+  const E = totalEnergy();
+  hEnergy.textContent = E.toExponential(3);
+  const drift = energyBaseline !== 0 ? Math.abs((E - energyBaseline) / energyBaseline) * 100 : 0;
+  hDrift.textContent = `${drift.toFixed(4)} %`;
+  hDrift.className = drift < 0.5 ? 'ok' : 'warn';
+  hStatus.textContent = paused ? 'PAUSED' : 'running';
+}
+
+// ---------------------------------------------------------------- main loop
+const dummyMat = new THREE.Matrix4();
+let lastTime = performance.now();
+let accumulator = 0;
+let trailFrame = 0;
+
+initSystem();
+
+function animate(now) {
+  requestAnimationFrame(animate);
+
+  const delta = Math.min((now - lastTime) / 1000, MAX_FRAME_DELTA);
+  lastTime = now;
+
+  if (!paused) {
+    accumulator += delta * timeSpeed;
+    let steps = 0;
+    while (accumulator >= DT && steps < 12) { // cap steps to avoid spiral of death
+      stepPhysics(DT);
+      accumulator -= DT;
+      steps++;
+    }
+    if (steps === 12) accumulator = 0;
+
+    // robustness: NaN / escape guards
+    for (const b of massive) {
+      if (!b.alive) continue;
+      if (!Number.isFinite(b.pos.x + b.pos.y + b.pos.z + b.vel.x + b.vel.y + b.vel.z)) {
+        initSystem();
+        break;
+      }
+      if (b.pos.lengthSq() > ESCAPE_R * ESCAPE_R && b !== star1 && b !== star2) {
+        b.alive = false;
+        b.mesh.visible = false;
+        b.line.visible = false;
+        b.line.geometry.setDrawRange(0, 0);
+        energyBaseline = totalEnergy();
+      }
+    }
+    for (let i = 0; i < DISK_N * 3; i += 3) {
+      const r2 = diskPos[i] * diskPos[i] + diskPos[i + 1] * diskPos[i + 1] + diskPos[i + 2] * diskPos[i + 2];
+      if (r2 > ESCAPE_R * ESCAPE_R || !Number.isFinite(r2)) {
+        // respawn on a fresh circular orbit
+        const r = 60 + Math.random() * 80;
+        const a = Math.random() * Math.PI * 2;
+        const v = Math.sqrt(G_BASE * (star1.mass + star2.mass) / r);
+        diskPos[i] = Math.cos(a) * r; diskPos[i + 1] = (Math.random() - 0.5) * 3; diskPos[i + 2] = Math.sin(a) * r;
+        diskVel[i] = -Math.sin(a) * v; diskVel[i + 1] = 0; diskVel[i + 2] = Math.cos(a) * v;
+      }
+    }
+  }
+
+  // sync visuals
+  star1.mesh.position.copy(star1.pos);
+  star2.mesh.position.copy(star2.pos);
+
+  for (let i = 0; i < DISK_N; i++) {
+    dummyMat.makeTranslation(diskPos[i * 3], diskPos[i * 3 + 1], diskPos[i * 3 + 2]);
+    diskMesh.setMatrixAt(i, dummyMat);
+  }
+  diskMesh.instanceMatrix.needsUpdate = true;
+
+  trailFrame++;
+  for (const slot of comets) {
+    if (!slot.body.alive) continue;
+    slot.mesh.position.copy(slot.body.pos);
+    if (trailFrame % 2 === 0) pushTrail(slot);
+    if (trailsVisible) refreshTrail(slot);
+  }
+
+  controls.update();
+  composer.render();
+
+  hudTimer += delta;
+  if (hudTimer > 0.2) { hudTimer = 0; updateHUD(); }
+}
+
+updateHUD();
+requestAnimationFrame(animate);
+</script>
+</body>
+</html>
