@@ -96,18 +96,26 @@ Default branch: **`master`**.
 
 | Branch | Tip | Status |
 |---|---|---|
-| `master` | `76186e3` local / `ba32cb5` on `origin/master` | published, **current fork default** (two unpushed docs commits locally) |
+| `master` | `29bc5d5` local / `ba32cb5` on `origin/master` | published, **current fork default** (two unpushed docs commits locally) |
 | `dev` | `ee9cf2b` | published, 29 commits behind `master` |
 | `680m-upstream-pr` | `95f62bc` | published, **merged PR #29 head** (code only) |
 | `680m-vision-rdna2` | `d98afb1` | published, ancestor of `master` |
 | `680m-prefill-perf` | `d79e268` | published, ancestor of `master` — **the currently deployed K16 engine** |
 | `680m-support` | `2a1fdbe` | published, **PR #11 head (closed)** — kept for reference, do not delete |
 
-`680m-prefill-rdna2` exists **locally only** (never pushed).
+`680m-prefill-rdna2` exists **locally only** (never pushed). `sync/upstream-2026-12-16` is
+**local only** — see §3.
 
 ---
 
 ## 3. Local branches
+
+Two lines of history now exist:
+
+1. the **fork line** (`27a9eda → … → master`), linear, docs-and-port history that ends with the
+   680M front door; and
+2. the **sync line** (`upstream/master @ 33bc2bd` + one docs commit), which is upstream's merged
+   engine plus this fork's documentation, and is the line to build and deploy.
 
 The **fork** history is **linear — no merge commits** (upstream now has merge commits from this
 batch; the fork chain does not). Every branch is a pointer on one chain, and all seven
@@ -133,18 +141,19 @@ non-`exp/*` branches are contained in `master`:
    …         29 docs/script/comment-only commits (BRANCHES, review scripts, docs)
    ba32cb5   docs: reframe the stop note as an invitation to take it further     ◀ origin/master
    917a1cb   docs: refresh BRANCHES for 2026-12-15
-   76186e3   docs: record PR #29 merged upstream (f40b67d)                       ◀ master (2 unpushed)
+   29bc5d5   docs: record PR #29 merged upstream (f40b67d)                       ◀ master (2 unpushed)
 ```
 
 | Branch | Tip | Tracks | Ahead of `27a9eda` | Behind `origin/master` | Purpose / state |
 |---|---|---|---:|---:|---|
-| `master` | `76186e3` | `origin/master` (ahead 2) | 46 | — | Default branch; fork front door + RDNA2 port + results + review scripts. |
+| `master` | `29bc5d5` | `origin/master` (ahead 2) | 46 | — | Default branch; fork front door + RDNA2 port + results + review scripts. |
 | `dev` | `ee9cf2b` | `origin/dev` | 15 | 29 | Older integration copy; the user guide's clone step still points here. Fast-forward to `master` only when asked. |
 | `680m-upstream-pr` | `95f62bc` | `origin/680m-upstream-pr` | 9 | 35 | **Merged PR #29 head.** Code only, branched from `27a9eda`; never put fork docs on it. Now redundant with upstream `master`; keep for history. |
 | `680m-vision-rdna2` | `d98afb1` | `origin/680m-vision-rdna2` | 10 | 34 | Historical: vision + user guide. Content is in `master`; reference only. |
 | `680m-prefill-perf` | `d79e268` | `origin/680m-prefill-perf` | 7 | 37 | Historical: FlashAttention milestone. **This is the engine binary deployed on the K16** (no vision, no post-merge PRs). Reference only as source. |
 | `680m-prefill-rdna2` | `c00eafb` | — (**local only**) | 5 | 39 | Historical: M3 prefill + hang fix. Reference only; push only if you want it public. |
 | `680m-support` | `2a1fdbe` | `origin/680m-support` | 3 | 41 | **PR #11 head, closed 2026-12-13.** Keep — do not delete; it is the link target in #11's history. |
+| `sync/upstream-2026-12-16` | `upstream/master` + 1 docs commit | — (**local only**) | 1 ahead of `33bc2bd`, 0 behind | upstream's merged engine (`#29` + 13 PRs) with this fork's docs re-applied. **Build/deploy candidate**; `master` stays the fallback. |
 
 "Ahead of `27a9eda`" = `git rev-list --count 27a9eda..<branch>`; "behind" is measured against
 the **published** `origin/master` so the local docs tail does not make the table churn.
@@ -179,6 +188,10 @@ a rebase of published `master`.
 6. **`exp/*` never leaves this machine.** Those branches are other people's work checked out
    for review; never push them, never open a PR from them, and never merge them into
    `master`/`dev` without a fresh explicit instruction.
+7. **`sync/*` is the upstream-tracking line, not a fork branch.** It is cut from
+   `upstream/master` and carries only documentation commits. Do not push it upstream, do not
+   rebase `master` onto it, and do not merge it back into `master` — promote it by making it
+   the build/deploy source, and keep `master` as the fallback.
 
 ---
 
