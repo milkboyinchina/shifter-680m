@@ -152,7 +152,7 @@ non-`exp/*` branches are contained in `master`:
 | `680m-prefill-perf` | `d79e268` | `origin/680m-prefill-perf` | 7 | 37 | Historical: FlashAttention milestone. **This is the engine binary deployed on the K16** (no vision, no post-merge PRs). Reference only as source. |
 | `680m-prefill-rdna2` | `c00eafb` | — (**local only**) | 5 | 39 | Historical: M3 prefill + hang fix. Reference only; push only if you want it public. |
 | `680m-support` | `2a1fdbe` | `origin/680m-support` | 3 | 41 | **PR #11 head, closed 2026-12-13.** Keep — do not delete; it is the link target in #11's history. |
-| `sync/upstream-2026-12-16` | `upstream/master` + 1 docs commit | — (**local only**) | 1 ahead of `33bc2bd`, 0 behind | upstream's merged engine (`#29` + 13 PRs) with this fork's docs re-applied. **Build/deploy candidate**; `master` stays the fallback. |
+| `sync/upstream-2026-12-16` | `upstream/master` + 1 docs commit | — (**local only**) | 1 ahead of `33bc2bd`, 0 behind | upstream's merged engine (`#29` + 13 PRs) with this fork's docs re-applied, docs-only diff (27 files). **Build/deploy candidate** — builds clean on the K16; `master` stays the fallback. |
 
 "Ahead of `27a9eda`" = `git rev-list --count 27a9eda..<branch>`; "behind" is measured against
 the **published** `origin/master` so the local docs tail does not make the table churn.
@@ -161,11 +161,9 @@ the **published** `origin/master` so the local docs tail does not make the table
 is **35 / 54**. The fork-only side is the entire `95f62bc..master` docs/results tail (the 9 port
 commits are shared); the upstream-only side is the other 13 PRs + the maintainer docs commits.
 Any local unpushed commit shifts the left number by one, which is why this table is anchored to
-`origin/master`. So the fork is **ahead in documentation, behind in engine code**. Reconciling
-that is decision **D1**
-in `.agents/plans/shifter-680m-upstream-merge-2026-12-16.md`; the recommended option is a new
-`sync/upstream-2026-12-16` branch cut from `upstream/master` with the fork docs re-applied, not
-a rebase of published `master`.
+`origin/master`. So the fork is **ahead in documentation, behind in engine code**. Decision
+**D1** (locked 2026-12-16) resolved it with the **`sync/upstream-2026-12-16`** branch cut from
+`upstream/master` + the fork docs re-applied, not a rebase of published `master`.
 
 ---
 
@@ -199,13 +197,13 @@ a rebase of published `master`.
 
 Other contributors' upstream PRs were checked out locally as **`exp/pr-<number>`** so they
 could be reviewed, built and A/B-tested without touching `master`, `dev` or
-`680m-upstream-pr`. **Every PR in that namespace is now merged upstream** (2026-12-16), so the
-branches are historical review checkouts, not pending work.
+`680m-upstream-pr`. **Every PR in that namespace merged upstream on 2026-12-16** and the 14
+local branches were **deleted the same day** (decision `D2`); the namespace is now empty.
 
 | | |
 |---|---|
 | Namespace | `exp/pr-<N>` = upstream PR #N head. Local only, **never pushed**, safe to reset or delete. |
-| Current | 14 branches: `exp/pr-{10,12,13,17,19,20,22,23,25,26,27,28,30,31}` — **all merged**; retirement is decision `D2` in the merge plan |
+| Current | **0 branches.** 14 existed (`exp/pr-{10,12,13,17,19,20,22,23,25,26,27,28,30,31}`), deleted 2026-12-16 after their PRs merged; the old tips are recorded in the tuning workspace's `results/20261216-2048-upstream-merge-static-reconciliation.md`, and `refs/remotes/upstream/pr/N` still resolves |
 | Adoption namespace | `exp/adopt-<N>` + `exp/integration-2026-12-15` from the archived `upstream-pr-adoption-2026-12-15.md` — **never created** (0/28 tasks) |
 | Create/refresh | `scripts/upstream-pr-test.sh N` |
 | Integration check | `scripts/upstream-pr-test.sh N --with-680m` — tries `exp/pr-N` + our port; reports conflicts and aborts the merge so the tree stays usable |
