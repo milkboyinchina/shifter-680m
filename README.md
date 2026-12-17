@@ -213,6 +213,26 @@ safetensors + a GGUF do), and the engine asserts `experts == 256` while `topk.co
 (`qwen4.cpp`, the Qwen3.6 path in `model.cpp`, `inkling.cpp`). Porting an architecture is a code
 project (loader + quant path + kernels + numerics gates), not a download.
 
+### Model expansion (ongoing)
+
+Qwen4 is the only family verified on the 680M; widening that set is the current development
+track. Candidates are tracked in a curated, evidence-backed catalog that marks each one
+launchable, blocked or broken, so nothing is presented as an option before it has evidence.
+As of 2026-12-18:
+
+| Candidate | State | Main blocker |
+|---|---|---|
+| **Inkling-2-Mini** (EXL3 `sc_3.10bpw`; 3-bit experts, 5-bit head) | feasibility spike in progress | `inkling2_loop_text` has no EXL3 loader or dispatch; 144 dense attention tensors are 7-bit (CPU-decode to INT8 needed); RDNA2 prefill is 1 token/step |
+| **Ling-3.0-tiny** (EXL3) | planned | KDA linear attention + MLA + MoE graph missing; the community quant uses the unsupported `mcg` codebook, so a `mul1` re-quant is needed |
+| **MiniCPM5-15B-A2.5B** (EXL3) | planned | no `minicpm5_moe` graph; upstream ExLlamaV3 lacks it too, so quantization is blocked upstream |
+| **LFM2.5-8B-A1B**, **ZAYA1.5-8B-Diffusion** | deferred | dropped in favor of Ling-3.0-tiny / non-autoregressive block diffusion with no EXL3 asset |
+
+No new model has passed a correctness gate or a K16 smoke test yet, so Qwen4 remains the only
+supported family. The expansion is text-only base decode first; vision, MTP and draft heads for
+new families come later. Promotion is strictly gated: numeric parity against a CPU reference,
+then a K16 load smoke, then a 3-rep benchmark only on an explicit "go" — anything short of that
+stays non-launchable in the catalog.
+
 ## Quick Start (Radeon 680M)
 
 Prerequisites: Linux with **Mesa RADV**, `g++` (C++20), `glslc` ≥ 1.4.x (Vulkan SDK), Python
