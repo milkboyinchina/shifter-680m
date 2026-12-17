@@ -1426,9 +1426,21 @@ class Model:
             with open(os.path.join(args.model, "config.json"), "r", encoding="utf-8") as f:
                 cfg = json.load(f)
             mtype = str(cfg.get("model_type", "")).lower()
-            self.is_inkling = False
-            self.is_qwen4 = ("qwen4" in mtype)
-            self.eos = QWEN_EOS
+            text_mtype = str((cfg.get("text_config") or {}).get("model_type", "")).lower()
+            self.is_inkling = ("inkling2" in mtype) or ("inkling2" in text_mtype)
+            self.is_qwen4 = ("qwen4" in mtype) or ("qwen4" in text_mtype)
+            if self.is_inkling:
+                self.eos = INKLING_EOS
+            elif self.is_qwen4:
+                self.eos = QWEN_EOS
+            else:
+                eos_cfg = cfg.get("eos_token_id")
+                if isinstance(eos_cfg, int):
+                    self.eos = (eos_cfg,)
+                elif isinstance(eos_cfg, list) and eos_cfg and all(isinstance(x, int) for x in eos_cfg):
+                    self.eos = tuple(eos_cfg)
+                else:
+                    self.eos = QWEN_EOS
             from tokenizers import Tokenizer
             tok_path = os.path.join(args.model, "tokenizer.json")
             if not os.path.isfile(tok_path):
@@ -1473,7 +1485,7 @@ class Model:
             raise ValueError("--reasoning-budget requires a Qwen4 model")
         self.default_thinking = False if args.no_thinking else None
         self.preserve_thinking = not args.no_preserve_thinking
-        spec_k = (7 if args.draft else 3) if args.spec_k is None else args.spec_k
+        spec_k = (7 if args.draft else (0 if self.is_inkling else 3)) if args.spec_k is None else args.spec_k
         mtp_vocab = (0 if args.draft else 65536) if args.mtp_vocab is None else args.mtp_vocab
         mmproj = (args.mmproj or "").strip()
         if mmproj.lower() in ("none", "off", "false"):

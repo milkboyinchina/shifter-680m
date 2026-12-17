@@ -159,6 +159,9 @@ std::vector<float> decode_exl3_matrix(const StStore &st, const std::string &pref
   const uint32_t bits = W16 / 16u;
   const uint32_t words = bits * 8u;
   const uint32_t K = KT * 16u, N = NT * 16u;
+  if ((K % 128u) != 0 || (N % 128u) != 0)
+    throw Error("EXL3 dense decode requires K and N multiples of 128 on " + prefix +
+                " (got " + std::to_string(N) + "x" + std::to_string(K) + ")");
   outN = N;
   outK = K;
 
@@ -366,6 +369,8 @@ void perm32_cols(float *mat, uint32_t N, uint32_t headDim) {
 }
 
 } // namespace
+
+#include "exl3_inkling.hpp"
 
 bool Checkpoint::embed_exl3(uint32_t token, float *dst) const {
   if (!exl3EmbedTrellis_) return false;
@@ -588,9 +593,15 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
   json cfg = json::parse(std::ifstream(cfgPath));
   const json &tc = cfg.contains("text_config") ? cfg["text_config"] : cfg;
   Config &k = config_;
-  k.modelType = tc.value("model_type", "qwen4_moe_text");
+  k.modelType = tc.value("model_type", cfg.value("model_type", "qwen4_moe_text"));
+  if (k.modelType == "inkling2_loop_text" || k.modelType == "inkling2_loop") {
+    json idx = json::parse(std::ifstream(idxPath));
+    load_exl3_inkling(dir, &cfg, &tc, &idx,
+                      std::chrono::duration_cast<std::chrono::nanoseconds>(tStart.time_since_epoch()).count());
+    return;
+  }
   if (k.modelType != "qwen4_moe_text")
-    throw Error("EXL3 loader currently supports qwen4_moe_text (got " + k.modelType + ")");
+    throw Error("EXL3 loader currently supports qwen4_moe_text and inkling2_loop_text (got " + k.modelType + ")");
 
   k.hidden = tc["hidden_size"];
   k.layers = tc["num_hidden_layers"];
@@ -685,6 +696,7 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
       st.tensors[name] = std::move(t);
     }
   }
+  detail::validate_exl3_codebook_mul1(cfg, dir, st);
 
   // Thread-safe helpers for storing owned CPU-decoded buffers and Weight records
   std::mutex mu;
