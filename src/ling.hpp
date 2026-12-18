@@ -170,6 +170,7 @@ void Model::ling_init(const std::filesystem::path &spv) {
 
   // Shared norms / combine / conv / MoE bucketing
   pipe_["rmsnorm"] = mk("rmsnorm", sizeof(NormPush), {0u, 0u, 0u});
+  pipe_["combine"] = mk("combine", sizeof(CombinePush));
   pipe_["combine_norm"] = mk("combine_norm", sizeof(CombineNormPush), {0u});
   pipe_["combine_moe"] = mk("combine_moe", sizeof(CombineMoePush));
   pipe_["gdn_conv"] = mk("gdn_conv", sizeof(ConvPush));
@@ -252,7 +253,7 @@ void Model::ling_init(const std::filesystem::path &spv) {
   const uint32_t M = Tmax * c.topK;
   reg("exl3_a", uint64_t(std::max<uint32_t>(M, Tmax)) * 4608u);
   reg("gu", uint64_t(M) * 2u * c.expertFf * 4u);
-  reg("yd", uint64_t(M) * H * 4u);
+  reg("yd", uint64_t(M + 1u) * H * 4u);
   reg("cnt", uint64_t(c.experts) * 4u);
   reg("off", uint64_t(c.experts) * 4u);
   reg("tok", uint64_t(M) * 4u);
@@ -392,8 +393,8 @@ void Model::ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, u
   if (L < c.firstKDenseReplace) {
     ling_linear_i8(p + "mlp.gate_up", R("xn"), T, R("dense_gu"));
     ling_linear_i8(p + "mlp.down", R("dense_gu"), T, R("tmp"), true);
-    CombineNormPush addOnly{R("x"), R("tmp"), 0, R("xn"), H, 0u, c.eps};
-    gpu_.dispatch(pipe_.at("combine_norm"), addOnly, T);
+    CombinePush addOnly{R("x"), R("tmp"), 0, T * H, 0u};
+    gpu_.dispatch(pipe_.at("combine"), addOnly, (T * H + 255u) / 256u);
     gpu_.barrier();
   } else {
     // Router + group-limited sigmoid top-K
@@ -403,10 +404,11 @@ void Model::ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, u
     gpu_.dispatch(pipe_.at("ling_topk"), tk, T);
     gpu_.barrier();
 
-    // Shared expert
+    // Shared expert (for T == 1, place directly in yd[topK] so combine.comp adds routed + shared in one pass)
     if (c.numSharedExperts > 0u) {
       ling_linear_i8(p + "moe.shared.gate", R("xn"), T, R("sh_gu"));
-      ling_linear_i8(p + "moe.shared.down", R("sh_gu"), T, R("ys"), true);
+      const uint64_t shDst = (T == 1u) ? (R("yd") + uint64_t(c.topK) * H * 4u) : R("ys");
+      ling_linear_i8(p + "moe.shared.down", R("sh_gu"), T, shDst, true);
     }
 
     // Routed EXL3 experts
@@ -443,19 +445,8 @@ void Model::ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, u
       gpu_.dispatch(pipe_.at("exl3_gemv_" + std::to_string(wd.exl3Bits)), gd, H / 128u, c.topK);
       gpu_.barrier();
 
-      // Identity pos[0..topK-1] = 0..topK-1 via group_small or direct combine_moe (group with T=1!)
-      GroupPush gp{R("sel"), R("cnt"), R("off"), R("tok"), R("exp"), R("pos"), R("ind"), R("tiles"),
-                   1u, c.topK, c.experts, F / 128u, H / 128u, 64u};
-      gpu_.dispatch(pipe_.at("group"), gp, 1u);
-      gpu_.barrier();
-      // Note: for T=1 decode, yd is indexed directly by slot 0..topK-1, so combine with trivial pos
+      // combine.comp sums k = 0..topK (routed slots 0..topK-1 + shared slot topK with wts[topK]=1.0)
       CombinePush cb{R("x"), R("yd"), R("wts"), H, c.topK};
-      // Add shared expert first via combine_norm (x += ys), then routed via combine
-      if (c.numSharedExperts > 0u) {
-        CombineNormPush addSh{R("x"), R("ys"), 0, R("xn"), H, 0u, c.eps};
-        gpu_.dispatch(pipe_.at("combine_norm"), addSh, 1u);
-        gpu_.barrier();
-      }
       gpu_.dispatch(pipe_.at("combine"), cb, (H + 255u) / 256u);
       gpu_.barrier();
     } else {
