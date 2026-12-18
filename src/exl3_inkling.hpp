@@ -242,6 +242,10 @@ void Checkpoint::load_exl3_inkling(const std::filesystem::path &dir,
     const auto &sv = st.at("model.llm.unembed.svh");
     if (tr.shape.size() != 3 || (tr.shape[2] % 16u) != 0)
       throw Error("EXL3 inkling2_loop_text: invalid model.llm.unembed.trellis shape");
+    uint64_t headN = tr.shape[1] * 16u;
+    if (headN < k.vocab || (headN % 128u) != 0 || sv.shape.size() != 1 || sv.shape[0] != headN)
+      throw Error("EXL3 inkling2_loop_text: model.llm.unembed trellis/svh N mismatch (trellis N=" +
+                  std::to_string(headN) + ", vocab=" + std::to_string(k.vocab) + ")");
     uint32_t headBits = uint32_t(tr.shape[2] / 16u);
     if (headBits < 3u || headBits > 5u)
       throw Error("EXL3 inkling2_loop_text: lm_head bits=" + std::to_string(headBits) +
@@ -252,7 +256,7 @@ void Checkpoint::load_exl3_inkling(const std::filesystem::path &dir,
     Weight w;
     w.name = "lm_head";
     w.codec = Codec::EXL3;
-    w.n = k.vocab;
+    w.n = headN;
     w.k = k.hidden;
     w.exl3Bits = headBits;
     w.core = "lm_head.trellis";

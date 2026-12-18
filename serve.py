@@ -162,10 +162,12 @@ class Engine:
 
     def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, eos=QWEN_EOS,
                  session_slots=0, session_max_tokens=32768, stall_timeout=0.0,
-                 preempt=False, preempt_chunk=FEED_CHUNK):
+                 preempt=False, preempt_chunk=FEED_CHUNK, chunk=None):
         self.preempt = bool(preempt)  # --preempt: a newer foreground request stops the one in flight
         self.preempt_chunk = max(1, int(preempt_chunk))  # --preempt-chunk: tokens per feed call while preempting
         cmd = [engine, "--model", model, "--serve", "--capacity", str(capacity)]
+        if chunk is not None:
+            cmd += ["--chunk", str(int(chunk))]
         if draft:
             cmd += ["--draft", draft]
         if engram:
@@ -1519,7 +1521,8 @@ class Model:
                              session_slots=args.session_slots, session_max_tokens=args.session_max_tokens,
                              stall_timeout=args.worker_stall_timeout,
                              preempt=getattr(args, "preempt", False),
-                             preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK))
+                             preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK),
+                             chunk=getattr(args, "chunk", None))
         self._bg_state_lock = threading.Lock()
         self._bg_event = threading.Event()
         self._bg_stop = False
@@ -2709,6 +2712,8 @@ def main():
                          "at ~650 tok/s), while each extra feed call costs ~5-10%% prefill throughput "
                          "on iGPUs; prefer a larger N (e.g. 8192) when long prefills are much more "
                          "common than cancels")
+    ap.add_argument("--chunk", type=int, default=None,
+                    help="Override engine prefill chunk size (--chunk forwarded to engine; default: engine default)")
     ap.add_argument("--spec-k", type=int, default=None,
                     help="Speculative draft tokens per step (0 to disable; defaults to 7 with --draft, else 3)")
     ap.add_argument("--mtp-vocab", type=int, default=None,

@@ -790,10 +790,11 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
   // 4. Q, K, V, Gate, Rel projections + dynamic conv taps + sinks.
   auto rec_i8_verify_quant = [&](const sq::Weight &lw, uint64_t in, uint32_t slotBase) {
     const uint64_t signs = lw.rotated ? addr(lw.signs) : 0;
+    const uint64_t scIn = lw.inputScale.empty() ? 0ull : addr(lw.inputScale);
     for (uint32_t s = 0; s < lw.segments.size(); ++s) {
       uint64_t dst = S("recd") + uint64_t(slotBase + s) * MaxVerify * Rec;
       gpu_.dispatch(quant_pipe(uint32_t(lw.k)),
-                    QuantPush{in, signs, addr(lw.inputScale), 0, 0, 0, dst,
+                    QuantPush{in, signs, scIn, 0, 0, 0, dst,
                               uint32_t(lw.k), uint32_t(lw.k), lw.segments[s].scaleIndex, 0, Rec},
                     T);
     }
@@ -1377,13 +1378,13 @@ void Model::inkling_head(uint64_t xAddr, const std::vector<uint64_t> &blocks, ui
   uint32_t headRows = c.unpaddedVocab ? c.unpaddedVocab : c.vocab;
   if (hw.codec == sq::Codec::EXL3) {
     uint32_t headGroups = (headRows + 127u) / 128u;
-    if (headGroups * 128u > c.vocab)
-      throw sq::Error("inkling EXL3 lm_head: padded 128-row groups exceed vocab_size");
+    if (headGroups * 128u > c.vocab || headGroups * 128u > hw.n)
+      throw sq::Error("inkling EXL3 lm_head: padded 128-row groups exceed vocab_size or weight N");
     gpu_.dispatch(pipe_["ink_exl3_qh_r1"],
                   InkExl3QuantPush{R("xn"), addr(hw.suh), 0, 0, R("a8"), H, H, InkExl3Rec, 0, 0.0f, 0.0f}, 1);
     gpu_.barrier();
     const std::string sb = std::to_string(hw.exl3Bits);
-    Exl3GemvPush hd{addr(hw.core), R("a8"), addr(hw.svh), outLogits, 0, H, c.vocab, 0u, InkExl3Rec, c.vocab, 0u};
+    Exl3GemvPush hd{addr(hw.core), R("a8"), addr(hw.svh), outLogits, 0, H, uint32_t(hw.n), 0u, InkExl3Rec, c.vocab, 0u};
     gpu_.dispatch(pipe_.at("exl3_gemv_" + sb + "_r1"), hd, headGroups, 1u);
     gpu_.barrier();
   } else {
@@ -1707,13 +1708,13 @@ void Model::inkling_head_batch(uint32_t T, uint64_t xAddr, const std::vector<uin
   uint32_t headRows = c.unpaddedVocab ? c.unpaddedVocab : c.vocab;
   if (hw.codec == sq::Codec::EXL3) {
     uint32_t headGroups = (headRows + 127u) / 128u;
-    if (headGroups * 128u > c.vocab)
-      throw sq::Error("inkling EXL3 lm_head: padded 128-row groups exceed vocab_size");
+    if (headGroups * 128u > c.vocab || headGroups * 128u > hw.n)
+      throw sq::Error("inkling EXL3 lm_head: padded 128-row groups exceed vocab_size or weight N");
     gpu_.dispatch(pipe_["ink_exl3_qh_r1"],
                   InkExl3QuantPush{B("xn"), addr(hw.suh), 0, 0, B("recd"), H, H, InkExl3Rec, 0, 0.0f, 0.0f}, T);
     gpu_.barrier();
     const std::string sb = std::to_string(hw.exl3Bits);
-    Exl3GemvPush hd{addr(hw.core), B("recd"), addr(hw.svh), outLogits, 0, H, c.vocab, 0u, InkExl3Rec, c.vocab, 0u};
+    Exl3GemvPush hd{addr(hw.core), B("recd"), addr(hw.svh), outLogits, 0, H, uint32_t(hw.n), 0u, InkExl3Rec, c.vocab, 0u};
     gpu_.dispatch(pipe_.at("exl3_gemv_" + sb + "_r1"), hd, headGroups, T);
     gpu_.barrier();
   } else {

@@ -76,13 +76,13 @@ int main(int argc, char **argv) {
   check(c.isSwa.size() == 2 && c.isSwa[0] && !c.isSwa[1], "isSwa pattern");
   check(c.loopStart == 1 && c.loopEnd == 2 && c.loopPasses == 2 && c.loopGateRank == 32, "loop_config");
   check(c.experts == 4 && c.topK == 2 && c.expertFf == 128, "MoE config");
-  check(c.vocab == 256 && c.unpaddedVocab == 250, "vocab/unpaddedVocab");
+  check(c.vocab == 192 && c.unpaddedVocab == 180, "vocab/unpaddedVocab");
   check(std::fabs(c.situBeta - 4.0f) < 1e-6f && std::fabs(c.situLinearBeta - 25.0f) < 1e-6f, "situ softcaps");
   check(std::fabs(c.routeScale - 8.0f) < 1e-6f && std::fabs(c.logitSoftcap - 30.0f) < 1e-6f, "routeScale/logitSoftcap");
 
-  // Verify lm_head (5-bit native EXL3)
+  // Verify lm_head (5-bit native EXL3, 128-padded N=256 > vocab=192)
   const auto &hw = ck.weight("lm_head");
-  check(hw.codec == sq::Codec::EXL3 && hw.exl3Bits == 5 && hw.n == 256 && hw.k == 256, "lm_head 5-bit EXL3");
+  check(hw.codec == sq::Codec::EXL3 && hw.exl3Bits == 5 && hw.n == 256 && hw.k == 256, "lm_head 5-bit EXL3 padded N");
 
   // Verify routed experts (3-bit uniform scatter EXL3)
   for (uint32_t l = 0; l < 2; ++l) {

@@ -170,7 +170,8 @@ def build_synthetic_inkling(out_dir: str, ref_dir: str, *, codebook="mul1", add_
 
     H, L, heads, kv_heads, hd = 256, 2, 24, 8, 128
     d_rel, extent, swa, sconv = 16, 16, 16, 4
-    experts, top_k, F, vocab, unpadded_vocab = 4, 2, 128, 256, 250
+    experts, top_k, F, vocab, unpadded_vocab = 4, 2, 128, 192, 180
+    head_n = ((vocab + 127) // 128) * 128  # 256, mirroring real 201024 -> 201088 EXL3 padding
     loop_start, loop_end, loop_passes, gate_rank = 1, 2, 2, 32
 
     cfg = {
@@ -245,8 +246,8 @@ def build_synthetic_inkling(out_dir: str, ref_dir: str, *, codebook="mul1", add_
     shard2["model.llm.norm.weight"] = rng.uniform(0.8, 1.2, size=(H,)).astype(np.float32)
     shard2["model.llm.attn_res.output_query"] = rng.normal(0.0, 0.1, size=(H,)).astype(np.float32)
 
-    # Unembed (lm_head, 5-bit EXL3)
-    tr, su, sv, m1 = make_exl3_mat(rng, vocab, H, head_bits)
+    # Unembed (lm_head, 5-bit EXL3, 128-padded N=head_n > vocab)
+    tr, su, sv, m1 = make_exl3_mat(rng, head_n, H, head_bits)
     shard2["model.llm.unembed.trellis"] = tr
     shard2["model.llm.unembed.suh"] = su
     shard2["model.llm.unembed.svh"] = sv
