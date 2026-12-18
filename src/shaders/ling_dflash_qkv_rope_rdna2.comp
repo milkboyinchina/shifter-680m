@@ -1,0 +1,78 @@
+#version 460
+// Ling-3.0-tiny DFlash QKV post-processing (RDNA2-safe, Qwen3-style draft layers).
+// For each token t and head h (head_dim = 128):
+//   q = RoPE_neox_halfsplit( RMSNorm_per_head(q_raw, q_norm.weight, eps), pos0+t )
+//   k = RoPE_neox_halfsplit( RMSNorm_per_head(k_raw, k_norm.weight, eps), pos0+t )
+//   v = v_raw
+// q_raw/k_raw/v_raw come from qkv[t, 0..3H) with q | k | v row blocks (H = heads*128).
+// q is optionally written to qOut [T, H] FP32; K and V are stored FP16 into the draft
+// KV cache row `pos = pos0 + t` (row stride H elements per head block, positions
+// indexed from 0).
+// Grid: (T, heads, 1), local_size_x = 128 (one thread per head dim).
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t qkv, qOut, kCache, vCache, qNormW, kNormW;
+  uint heads, T, pos0;
+  float theta, eps;
+} p;
+
+shared float sQ[128];
+shared float sK[128];
+shared float red[32];
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  uint h = gl_WorkGroupID.y;
+  uint d = gl_LocalInvocationID.x;
+  uint H = p.heads * 128u;
+  uint64_t row = p.qkv + uint64_t(t) * 3u * H * 4u;
+  F32 QV = F32(row);
+  F32 KV = F32(row + uint64_t(H) * 4u);
+  F32 VV = F32(row + uint64_t(2u * H) * 4u);
+  uint qBase = h * 128u;
+
+  // Per-head RMSNorm for Q and K (plain weight, no +1 offset).
+  float qv = QV.v[qBase + d];
+  float qs = subgroupAdd(qv * qv);
+  if (subgroupElect()) red[gl_SubgroupID] = qs;
+  barrier();
+  float qtot = 0.0;
+  for (uint i = 0u; i < gl_NumSubgroups; ++i) qtot += red[i];
+  float qinv = inversesqrt(qtot * (1.0 / 128.0) + p.eps);
+  barrier();
+
+  float kv = KV.v[qBase + d];
+  float ks = subgroupAdd(kv * kv);
+  if (subgroupElect()) red[gl_SubgroupID] = ks;
+  barrier();
+  float ktot = 0.0;
+  for (uint i = 0u; i < gl_NumSubgroups; ++i) ktot += red[i];
+  float kinv = inversesqrt(ktot * (1.0 / 128.0) + p.eps);
+  barrier();
+
+  sQ[d] = qv * qinv * bf16_at(p.qNormW, d);
+  sK[d] = kv * kinv * bf16_at(p.kNormW, d);
+  barrier();
+
+  // NeoX half-split RoPE: pairs (i, i + 64), frequency rope_theta^(-2i/128).
+  uint pos = p.pos0 + t;
+  if (d < 64u) {
+    float ang = float(pos) * pow(p.theta, -float(2u * d) / 128.0);
+    float c = cos(ang), sn = sin(ang);
+    float qa = sQ[d], qb = sQ[d + 64u];
+    float ka = sK[d], kb = sK[d + 64u];
+    sQ[d] = qa * c - qb * sn;
+    sQ[d + 64u] = qb * c + qa * sn;
+    sK[d] = ka * c - kb * sn;
+    sK[d + 64u] = kb * c + ka * sn;
+  }
+  barrier();
+
+  uint idx = t * H + qBase + d;
+  if (p.qOut != uint64_t(0))
+    F32(p.qOut + uint64_t(idx) * 4u).v[0] = sQ[d];
+  uint64_t kvOff = (uint64_t(pos) * H + uint64_t(qBase + d)) * 2u;
+  F16(p.kCache + kvOff).v[0] = float16_t(sK[d]);
+  F16(p.vCache + kvOff).v[0] = float16_t(VV.v[qBase + d]);
+}

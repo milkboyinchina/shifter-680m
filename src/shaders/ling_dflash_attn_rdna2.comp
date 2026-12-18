@@ -1,0 +1,57 @@
+#version 460
+// Ling-3.0-tiny DFlash non-causal draft attention (RDNA2-safe).
+// Single concatenated KV stream over positions [0, nCtx) context + [nCtx, nCtx+Tblock)
+// block rows (anchor + masks). No causal mask inside the block (ENCODER_ONLY semantics).
+// head_dim = 128 fixed; heads configurable; KV rows FP16 [capacity][heads*128].
+// Grid: (heads, Tblock, 1), local_size_x = 128 (one thread per head dim).
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t q, kCache, vCache, out_;
+  uint heads, Tblock, nCtx;
+  float scale;
+} p;
+
+shared float sQ[128];
+shared float red[32];
+
+void main() {
+  uint h = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint d = gl_LocalInvocationID.x;
+  uint H = p.heads * 128u;
+  uint qIdx = t * H + h * 128u + d;
+  sQ[d] = F32(p.q + uint64_t(qIdx) * 4u).v[0];
+  barrier();
+
+  float m = -1e30;
+  float l = 0.0;
+  float acc = 0.0;
+  uint nPos = p.nCtx + p.Tblock;
+  uint kBase = h * 128u + d;
+
+  for (uint pos = 0u; pos < nPos; ++pos) {
+    uint64_t off = (uint64_t(pos) * H + uint64_t(kBase)) * 2u;
+    float kd = float(F16(p.kCache + off).v[0]);
+    float vd = float(F16(p.vCache + off).v[0]);
+    float prod = sQ[d] * kd;
+    float ws = subgroupAdd(prod);
+    if (subgroupElect()) red[gl_SubgroupID] = ws;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += red[i];
+    float score = tot * p.scale;
+    barrier();
+
+    float mNew = max(m, score);
+    float alpha = exp(m - mNew);
+    float w = exp(score - mNew);
+    l = l * alpha + w;
+    acc = acc * alpha + w * vd;
+    m = mNew;
+    barrier();
+  }
+
+  float invL = (l > 0.0) ? (1.0 / l) : 0.0;
+  F32(p.out_ + uint64_t(qIdx) * 4u).v[0] = acc * invL;
+}

@@ -1,0 +1,24 @@
+#version 460
+// Ling-3.0-tiny DFlash context feature concatenation (RDNA2-safe).
+// tap layout: 5 target-layer slices [layer_select][Tmax][H] FP32 (layer-major).
+// out layout: [T][5*H] FP32 = concat(tap[0][t], tap[1][t], ..., tap[4][t]).
+// Grid: (T, 1, 1), local_size_x = 256.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t tap, out_;
+  uint T, Tmax, H;
+} p;
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint total = 5u * p.H;
+  uint64_t outRow = p.out_ + uint64_t(t) * total * 4u;
+  for (uint i = tid; i < total; i += 256u) {
+    uint k = i / p.H;
+    uint h = i - k * p.H;
+    uint64_t src = (uint64_t(k) * p.Tmax * p.H + uint64_t(t) * p.H + h) * 4u;
+    F32(outRow + uint64_t(i) * 4u).v[0] = F32(p.tap + src).v[0];
+  }
+}

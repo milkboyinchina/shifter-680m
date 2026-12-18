@@ -178,8 +178,9 @@ void Model::ling_init(const std::filesystem::path &spv) {
   pipe_["group"] = mk("group", sizeof(GroupPush));
 
   // EXL3 mul1 quantizers & kernels (routed experts: 3/4-bit; lm_head: 3/4/5-bit)
-  pipe_["exl3_quant_1536_r1"] = mk("exl3_quant", sizeof(LingExl3QuantPush), {(1536u / 128u) * 32u, 0u, 0u, 1u});
-  pipe_["exl3_quant_1536_r0"] = mk("exl3_quant", sizeof(LingExl3QuantPush), {(1536u / 128u) * 32u, 0u, 0u, 0u});
+  const uint32_t exl3HThreads = (c.hidden / 128u) * 32u;
+  pipe_["exl3_quant_H_r1"] = mk("exl3_quant", sizeof(LingExl3QuantPush), {exl3HThreads, 0u, 0u, 1u});
+  pipe_["exl3_quant_H_r0"] = mk("exl3_quant", sizeof(LingExl3QuantPush), {exl3HThreads, 0u, 0u, 0u});
   pipe_["exl3_quant_swiglu_512_r1"] = mk("exl3_quant", sizeof(LingExl3QuantPush), {(512u / 128u) * 32u, 1u, 0u, 1u});
   pipe_["exl3_quant_swiglu_512_r0"] = mk("exl3_quant", sizeof(LingExl3QuantPush), {(512u / 128u) * 32u, 1u, 0u, 0u});
   for (uint32_t bits : {3u, 4u, 5u}) {
@@ -203,6 +204,17 @@ void Model::ling_init(const std::filesystem::path &spv) {
 
   ling_upload_weights();
 
+  // Optional DFlash companion drafter (direct inclusionAI/Ling-3.0-tiny-UBTree load).
+  const bool hasDraft = !opt_.draft.empty();
+  if (hasDraft) {
+    if (c.layers <= 22u) throw sq::Error("ling DFlash requires target layers >= 23 (target_layer_ids up to 22)");
+    lingDflash_ = std::make_unique<LingDFlash>();
+    lingDflash_->load_dir(opt_.draft, c.hidden, c.heads);
+    std::fprintf(stderr, "ling-dflash: loaded %s (%u layers, hidden %u, ignored %u selector tensors, INT8 %.1f MiB)\n",
+                 opt_.draft.filename().c_str(), lingDflash_->layers_, lingDflash_->hidden_,
+                 lingDflash_->ignoredSelectorTensors_, lingDflash_->quantWeightBytes_ / 1048576.0);
+  }
+
   // State allocation: 18 KDA layers (S[16,128,128] FP32 + convRing[3,6144] FP32)
   uint32_t kdaLayers = 0, mlaLayers = 0;
   for (bool full : c.fullAttention) (full ? mlaLayers : kdaLayers)++;
@@ -210,6 +222,7 @@ void Model::ling_init(const std::filesystem::path &spv) {
   const uint32_t C = 3u * c.heads * c.headDim; // 6144
   const uint64_t kdaLayerBytes = uint64_t(c.heads) * 128u * 128u * 4u + 3ull * C * 4u;
   state_ = gpu_.alloc(uint64_t(kdaLayers) * kdaLayerBytes, "ling kda state");
+  if (hasDraft) specState_ = gpu_.alloc(state_.size, "ling spec kda backup");
 
   // Compressed MLA KV cache: 6 layers * capacity * (512 + 64) * 2 B = 1,152 B/token/layer
   kvElemBytes_ = (c.kvLoraRank + c.qkRopeHeadDim) * 2u; // 1152
@@ -220,6 +233,8 @@ void Model::ling_init(const std::filesystem::path &spv) {
   // Scratch buffer sized for prefill chunk (cap at 512 tokens to bound K16 GTT footprint)
   if (opt_.chunk > 512u) opt_.chunk = 512u;
   const uint32_t Tmax = std::max<uint32_t>(1u, opt_.chunk);
+  const uint32_t Smax = std::max<uint32_t>(Tmax, hasDraft ? 16u : 1u);
+  lingTmax_ = Smax;
   const uint32_t H = c.hidden;
   const uint32_t A8S = 5120u; // 512-B header + up to 4608 INT8 codes
   uint64_t at = 0;
@@ -227,31 +242,31 @@ void Model::ling_init(const std::filesystem::path &spv) {
     off_[name] = at;
     at += (bytes + 255ull) & ~255ull;
   };
-  reg("x", uint64_t(Tmax) * H * 4u);
-  reg("xn", uint64_t(Tmax) * H * 4u);
-  reg("a8", uint64_t(Tmax) * A8S);
-  reg("qkv", uint64_t(Tmax) * C * 4u);
-  reg("conv", uint64_t(Tmax) * C * 4u);
-  reg("kda_f", uint64_t(Tmax) * c.heads * c.headDim * 4u);
-  reg("kda_g", uint64_t(Tmax) * c.heads * c.headDim * 4u);
-  reg("kda_b", uint64_t(Tmax) * c.heads * 4u);
-  reg("attn_o", uint64_t(Tmax) * c.heads * c.headDim * 4u);
-  reg("qa", uint64_t(Tmax) * c.qLoraRank * 4u);
-  reg("qan", uint64_t(Tmax) * c.qLoraRank * 4u);
-  reg("qb", uint64_t(Tmax) * c.heads * (c.qkNopeHeadDim + c.qkRopeHeadDim) * 4u);
-  reg("kva", uint64_t(Tmax) * 640u * 4u); // padded to 640
-  reg("qabs", uint64_t(Tmax) * c.heads * (c.kvLoraRank + c.qkRopeHeadDim) * 4u);
-  reg("olat", uint64_t(Tmax) * c.heads * c.kvLoraRank * 4u);
-  reg("mgate", uint64_t(Tmax) * c.heads * 4u);
-  reg("tmp", uint64_t(Tmax) * H * 4u);
-  reg("dense_gu", uint64_t(Tmax) * 2u * c.denseFf * 4u);
-  reg("rlog", uint64_t(Tmax) * c.experts * 4u);
-  reg("sel", uint64_t(Tmax) * c.topK * 4u);
-  reg("wts", uint64_t(Tmax) * (c.topK + 1u) * 4u);
-  reg("sh_gu", uint64_t(Tmax) * 2u * c.sharedFf * 4u);
-  reg("ys", uint64_t(Tmax) * H * 4u);
-  const uint32_t M = Tmax * c.topK;
-  reg("exl3_a", uint64_t(std::max<uint32_t>(M, Tmax)) * 4608u);
+  reg("x", uint64_t(Smax) * H * 4u);
+  reg("xn", uint64_t(Smax) * H * 4u);
+  reg("a8", uint64_t(Smax) * A8S);
+  reg("qkv", uint64_t(Smax) * C * 4u);
+  reg("conv", uint64_t(Smax) * C * 4u);
+  reg("kda_f", uint64_t(Smax) * c.heads * c.headDim * 4u);
+  reg("kda_g", uint64_t(Smax) * c.heads * c.headDim * 4u);
+  reg("kda_b", uint64_t(Smax) * c.heads * 4u);
+  reg("attn_o", uint64_t(Smax) * c.heads * c.headDim * 4u);
+  reg("qa", uint64_t(Smax) * c.qLoraRank * 4u);
+  reg("qan", uint64_t(Smax) * c.qLoraRank * 4u);
+  reg("qb", uint64_t(Smax) * c.heads * (c.qkNopeHeadDim + c.qkRopeHeadDim) * 4u);
+  reg("kva", uint64_t(Smax) * 640u * 4u); // padded to 640
+  reg("qabs", uint64_t(Smax) * c.heads * (c.kvLoraRank + c.qkRopeHeadDim) * 4u);
+  reg("olat", uint64_t(Smax) * c.heads * c.kvLoraRank * 4u);
+  reg("mgate", uint64_t(Smax) * c.heads * 4u);
+  reg("tmp", uint64_t(Smax) * H * 4u);
+  reg("dense_gu", uint64_t(Smax) * 2u * c.denseFf * 4u);
+  reg("rlog", uint64_t(Smax) * c.experts * 4u);
+  reg("sel", uint64_t(Smax) * c.topK * 4u);
+  reg("wts", uint64_t(Smax) * (c.topK + 1u) * 4u);
+  reg("sh_gu", uint64_t(Smax) * 2u * c.sharedFf * 4u);
+  reg("ys", uint64_t(Smax) * H * 4u);
+  const uint32_t M = Smax * c.topK;
+  reg("exl3_a", uint64_t(std::max<uint32_t>(M, Smax)) * 4608u);
   reg("gu", uint64_t(M) * 2u * c.expertFf * 4u);
   reg("yd", uint64_t(M + 1u) * H * 4u);
   reg("cnt", uint64_t(c.experts) * 4u);
@@ -261,13 +276,17 @@ void Model::ling_init(const std::filesystem::path &spv) {
   reg("pos", uint64_t(M) * 4u);
   reg("ind", 16u * 4u);
   reg("tiles", uint64_t(c.experts + M) * 8u);
+  if (hasDraft) reg("dftap", 5ull * Smax * H * 4u);
   scratch_ = gpu_.alloc(at, "ling scratch");
 
   // Host-visible IO buffer (logits + input embeddings; reserve padded headN for exl3_gemv)
   const uint32_t headN = uint32_t(ck_.weight("text.output_head").n);
+  const uint32_t logitStride = std::max<uint32_t>(c.vocab, headN);
+  const uint32_t logitRows = hasDraft ? 16u : 1u;
   ioLogitsOff_ = H * 4u + 256u;
-  ioEmbedOff_ = (ioLogitsOff_ + uint64_t(std::max<uint32_t>(c.vocab, headN)) * 4u + 4095ull) & ~4095ull;
-  io_ = gpu_.alloc_host(ioEmbedOff_ + uint64_t(Tmax) * H * 4u, "ling io");
+  ioEmbedOff_ = (ioLogitsOff_ + uint64_t(logitRows) * logitStride * 4u + 4095ull) & ~4095ull;
+  io_ = gpu_.alloc_host(ioEmbedOff_ + uint64_t(Smax) * H * 4u, "ling io");
+  if (hasDraft) lingDflash_->init_gpu(gpu_, spv, opt_.capacity, Smax);
 
   reset();
 }
@@ -422,7 +441,7 @@ void Model::ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, u
     if (T == 1u) {
       // Decode: 8 routed expert slots via exl3_quant + exl3_gemv
       LingExl3QuantPush qg{R("xn"), addr(wg.suh), R("sel"), 0, R("exl3_a"), H, 0, 4608u, 0};
-      gpu_.dispatch(pipe_.at("exl3_quant_1536_r1"), qg, c.topK);
+      gpu_.dispatch(pipe_.at("exl3_quant_H_r1"), qg, c.topK);
       gpu_.barrier();
       LingExl3GemvPush gg{addr(wg.core), R("exl3_a"), addr(wg.svh), R("gu"), R("sel"),
                           H, F, guStrideB, 4608u, 2u * F, 0u};
@@ -430,7 +449,7 @@ void Model::ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, u
       gpu_.barrier();
 
       LingExl3QuantPush qu{R("xn"), addr(wu.suh), R("sel"), 0, R("exl3_a"), H, 0, 4608u, 0};
-      gpu_.dispatch(pipe_.at("exl3_quant_1536_r1"), qu, c.topK);
+      gpu_.dispatch(pipe_.at("exl3_quant_H_r1"), qu, c.topK);
       gpu_.barrier();
       LingExl3GemvPush guP{addr(wu.core), R("exl3_a"), addr(wu.svh), R("gu"), R("sel"),
                            H, F, guStrideB, 4608u, 2u * F, F};
@@ -458,7 +477,7 @@ void Model::ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, u
       gpu_.barrier();
 
       LingExl3QuantPush qg{R("xn"), addr(wg.suh), R("exp"), R("tok"), R("exl3_a"), H, H, 4608u, 0};
-      gpu_.dispatch(pipe_.at("exl3_quant_1536_r0"), qg, M);
+      gpu_.dispatch(pipe_.at("exl3_quant_H_r0"), qg, M);
       gpu_.barrier();
       LingExl3GemmPush gg{addr(wg.core), R("exl3_a"), addr(wg.svh), R("gu"), R("cnt"), R("off"), R("tiles"),
                           H, F, guStrideB, 4608u, 2u * F, 0u};
@@ -466,7 +485,7 @@ void Model::ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, u
       gpu_.barrier();
 
       LingExl3QuantPush qu{R("xn"), addr(wu.suh), R("exp"), R("tok"), R("exl3_a"), H, H, 4608u, 0};
-      gpu_.dispatch(pipe_.at("exl3_quant_1536_r0"), qu, M);
+      gpu_.dispatch(pipe_.at("exl3_quant_H_r0"), qu, M);
       gpu_.barrier();
       LingExl3GemmPush guP{addr(wu.core), R("exl3_a"), addr(wu.svh), R("gu"), R("cnt"), R("off"), R("tiles"),
                            H, F, guStrideB, 4608u, 2u * F, F};
@@ -486,25 +505,48 @@ void Model::ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, u
       gpu_.barrier();
     }
   }
+
+  // DFlash target feature tap: completed post-layer residual stream at layers 4,8,12,16,22.
+  if (lingDflash_) {
+    int tapIdx = (L == 4u) ? 0 : (L == 8u) ? 1 : (L == 12u) ? 2 : (L == 16u) ? 3 : (L == 22u) ? 4 : -1;
+    if (tapIdx >= 0) {
+      uint64_t dst = scratch_.address + off_.at("dftap") + uint64_t(tapIdx) * lingTmax_ * H * 4u;
+      gpu_.copy(scratch_, off_["x"], scratch_, dst, uint64_t(T) * H * 4u);
+      gpu_.barrier();
+    }
+  }
+}
+
+void Model::ling_store_draft_context(uint32_t T, uint32_t pos0) {
+  if (!lingDflash_) return;
+  lingDflash_->store_context(gpu_, scratch_.address + off_.at("dftap"), lingTmax_, T, pos0);
 }
 
 void Model::ling_head(uint64_t xLastAddr) {
+  ling_head_batch(xLastAddr, 1u, io_.address + ioLogitsOff_);
+}
+
+void Model::ling_head_batch(uint64_t xAddr, uint32_t T, uint64_t outLogitsAddr) {
+  const auto &c = ck_.config();
+  auto R = [&](const char *name) { return scratch_.address + off_.at(name); };
+  NormPush fn{xAddr, addr("text.norm"), R("xn"), 0, c.hidden, 0u, c.eps};
+  gpu_.dispatch(pipe_.at("rmsnorm"), fn, T);
+  gpu_.barrier();
+  ling_lm_head_batch(R("xn"), T, outLogitsAddr);
+}
+
+void Model::ling_lm_head_batch(uint64_t xNormAddr, uint32_t T, uint64_t outLogitsAddr) {
   const auto &c = ck_.config();
   const auto &hw = ck_.weight("text.output_head");
   auto R = [&](const char *name) { return scratch_.address + off_.at(name); };
-
-  NormPush fn{xLastAddr, addr("text.norm"), R("xn"), 0, c.hidden, 0u, c.eps};
-  gpu_.dispatch(pipe_.at("rmsnorm"), fn, 1u);
-  gpu_.barrier();
-
-  LingExl3QuantPush qh{R("xn"), addr(hw.suh), 0, 0, R("exl3_a"), c.hidden, 0, 4608u, 0};
-  gpu_.dispatch(pipe_.at("exl3_quant_1536_r1"), qh, 1u);
-  gpu_.barrier();
-
   const uint32_t headN = uint32_t(hw.n);
-  LingExl3GemvPush gh{addr(hw.core), R("exl3_a"), addr(hw.svh), io_.address + ioLogitsOff_, 0,
-                      c.hidden, headN, 0u, 4608u, c.vocab, 0u};
-  gpu_.dispatch(pipe_.at("exl3_gemv_" + std::to_string(hw.exl3Bits)), gh, headN / 128u, 1u);
+  const uint32_t rowStride = std::max<uint32_t>(c.vocab, headN);
+  LingExl3QuantPush qh{xNormAddr, addr(hw.suh), 0, 0, R("exl3_a"), c.hidden, c.hidden, 4608u, 0};
+  gpu_.dispatch(pipe_.at("exl3_quant_H_r1"), qh, T);
+  gpu_.barrier();
+  LingExl3GemvPush gh{addr(hw.core), R("exl3_a"), addr(hw.svh), outLogitsAddr, 0,
+                      c.hidden, headN, 0u, 4608u, rowStride, 0u};
+  gpu_.dispatch(pipe_.at("exl3_gemv_" + std::to_string(hw.exl3Bits)), gh, headN / 128u, T);
   gpu_.barrier();
 }
 
@@ -536,12 +578,15 @@ std::vector<float> Model::ling_step(uint32_t token, int stopAfter) {
     return out;
   }
 
+  ling_store_draft_context(1u, pos_);
   ling_head(scratch_.address + off_["x"]);
   gpu_.submit_wait();
   pos_++;
+  const uint32_t headN = uint32_t(ck_.weight("text.output_head").n);
   lastLogits_.resize(c.vocab);
   std::memcpy(lastLogits_.data(), static_cast<const uint8_t *>(io_.map) + ioLogitsOff_,
               uint64_t(c.vocab) * 4u);
+  (void)headN;
   return lastLogits_;
 }
 
@@ -581,6 +626,7 @@ void Model::ling_prefill(const std::vector<uint32_t> &ids) {
         kdaIdx++;
       }
     }
+    ling_store_draft_context(T, pos_);
     if (done + T == total) {
       ling_head(scratch_.address + off_["x"] + uint64_t(T - 1u) * H * 4u);
     }
@@ -592,6 +638,138 @@ void Model::ling_prefill(const std::vector<uint32_t> &ids) {
   lastLogits_.resize(c.vocab);
   std::memcpy(lastLogits_.data(), static_cast<const uint8_t *>(io_.map) + ioLogitsOff_,
               uint64_t(c.vocab) * 4u);
+}
+
+
+void Model::ling_verify_forward(const std::vector<uint32_t> &tokens,
+                                std::vector<std::vector<float>> &outLogits) {
+  if (!lingDflash_)
+    throw sq::Error("ling_verify_forward requires --draft Ling DFlash directory");
+  const auto &c = ck_.config();
+  const uint32_t T = uint32_t(tokens.size());
+  const uint32_t H = c.hidden;
+  if (T < 2u || T > 16u)
+    throw sq::Error("ling_verify_forward: tokens.size()=" + std::to_string(T) + " must be in [2, 16]");
+  if (pos_ + T > opt_.capacity)
+    throw sq::Error("context capacity exhausted");
+  float *emb = reinterpret_cast<float *>(static_cast<uint8_t *>(io_.map) + ioEmbedOff_);
+  for (uint32_t t = 0; t < T; ++t)
+    embed_token(tokens[t], emb + uint64_t(t) * H);
+
+  stamps_.clear();
+  timing_.clear();
+  gpu_.begin();
+  // Pre-verify KDA compatibility backup (restored + serial replay in verify_commit).
+  gpu_.copy(state_, 0, specState_, 0, state_.size);
+  gpu_.barrier();
+  gpu_.copy(io_, ioEmbedOff_, scratch_, off_["x"], uint64_t(T) * H * 4u);
+  gpu_.barrier();
+
+  uint32_t kdaIdx = 0, mlaIdx = 0;
+  for (uint32_t L = 0; L < c.layers; ++L) {
+    ling_layer(L, T, pos_, kdaIdx, mlaIdx);
+    if (c.fullAttention[L]) mlaIdx++; else kdaIdx++;
+    // Flush per MLA layer to stay below the 2 s AMDGPU TDR watchdog (same as prefill).
+    if (c.fullAttention[L] && L + 1u < c.layers) {
+      gpu_.submit_wait();
+      gpu_.begin();
+    }
+  }
+  ling_head_batch(scratch_.address + off_["x"], T, io_.address + ioLogitsOff_);
+  stamp("head");
+  gpu_.host_barrier();
+  gpu_.submit_wait();
+
+  lastVerifyT_ = T;
+  outLogits.resize(T);
+  const uint32_t headN = uint32_t(ck_.weight("text.output_head").n);
+  const uint32_t rowStride = std::max<uint32_t>(c.vocab, headN);
+  const float *src = reinterpret_cast<const float *>(static_cast<const uint8_t *>(io_.map) + ioLogitsOff_);
+  for (uint32_t t = 0; t < T; ++t) {
+    outLogits[t].resize(c.vocab);
+    std::memcpy(outLogits[t].data(), src + uint64_t(t) * rowStride, uint64_t(c.vocab) * 4u);
+  }
+}
+
+void Model::ling_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
+                               const std::vector<float> &finalLogits) {
+  if (!lingDflash_)
+    throw sq::Error("ling_verify_commit requires --draft Ling DFlash directory");
+  const uint32_t T = uint32_t(tokens.size());
+  if (keep == 0 || keep > T || T != lastVerifyT_)
+    throw sq::Error("ling_verify_commit: bad keep count");
+  const auto &c = ck_.config();
+  const uint32_t H = c.hidden;
+
+  // Restore the pre-verify KDA state, then replay the kept prefix serially (T=1)
+  // through the canonical decode path so persistent KDA/conv/MLA/draft-context
+  // state is bit-identical to serial ling_step (zero drift on any keep).
+  gpu_.begin();
+  gpu_.copy(specState_, 0, state_, 0, state_.size);
+  gpu_.submit_wait();
+  float *emb = reinterpret_cast<float *>(static_cast<uint8_t *>(io_.map) + ioEmbedOff_);
+  const uint32_t basePos = pos_;
+  for (uint32_t k = 0; k < keep; ++k) {
+    embed_token(tokens[k], emb);
+    gpu_.begin();
+    gpu_.copy(io_, ioEmbedOff_, scratch_, off_["x"], uint64_t(H) * 4u);
+    gpu_.barrier();
+    uint32_t kdaIdx = 0, mlaIdx = 0;
+    for (uint32_t L = 0; L < c.layers; ++L) {
+      ling_layer(L, 1u, basePos + k, kdaIdx, mlaIdx);
+      if (c.fullAttention[L]) mlaIdx++; else kdaIdx++;
+      if (c.fullAttention[L] && L + 1u < c.layers) {
+        gpu_.submit_wait();
+        gpu_.begin();
+      }
+    }
+    ling_store_draft_context(1u, basePos + k);
+    gpu_.submit_wait();
+  }
+  pos_ = basePos + keep;
+  lastLogits_ = finalLogits;
+}
+
+std::vector<uint32_t> Model::ling_dflash_draft_block(uint32_t anchorTok, uint32_t K,
+                                                      std::vector<std::vector<float>> *outLogits) {
+  if (!lingDflash_)
+    throw sq::Error("ling_dflash_draft_block requires --draft Ling DFlash directory");
+  if (K == 0u || K > lingDflash_->blockSize_ - 1u)
+    throw sq::Error("ling_dflash_draft_block: K out of range");
+  const auto &c = ck_.config();
+  const uint32_t H = c.hidden;
+  const uint32_t T = K + 1u;
+  if (pos_ + T > opt_.capacity)
+    throw sq::Error("context capacity exhausted");
+  std::vector<float> emb(size_t(T) * H);
+  embed_token(anchorTok, emb.data());
+  std::vector<float> mask(H);
+  embed_token(lingDflash_->maskTokenId_, mask.data());
+  for (uint32_t t = 1; t < T; ++t)
+    std::memcpy(emb.data() + size_t(t) * H, mask.data(), size_t(H) * 4u);
+
+  gpu_.begin();
+  lingDflash_->forward_backbone_host(gpu_, emb.data(), T, pos_);
+  const uint32_t headN = uint32_t(ck_.weight("text.output_head").n);
+  const uint32_t rowStride = std::max<uint32_t>(c.vocab, headN);
+  const uint64_t logitsAddr = io_.address + ioLogitsOff_;
+  // Anchor-inclusive convention: rows 1..K (not row 0) predict positions pos_+1..pos_+K.
+  ling_lm_head_batch(lingDflash_->final_hidden_addr() + uint64_t(H) * 4u, K, logitsAddr);
+  lingDflash_->argmax_rows(gpu_, logitsAddr, K, c.vocab, rowStride);
+  gpu_.host_barrier();
+  gpu_.submit_wait();
+
+  std::vector<uint32_t> ids(K);
+  std::memcpy(ids.data(), lingDflash_->ids_host(), size_t(K) * 4u);
+  if (outLogits) {
+    outLogits->resize(K);
+    const float *src = reinterpret_cast<const float *>(static_cast<const uint8_t *>(io_.map) + ioLogitsOff_);
+    for (uint32_t t = 0; t < K; ++t) {
+      (*outLogits)[t].resize(c.vocab);
+      std::memcpy((*outLogits)[t].data(), src + uint64_t(t) * rowStride, uint64_t(c.vocab) * 4u);
+    }
+  }
+  return ids;
 }
 
 } // namespace eng
