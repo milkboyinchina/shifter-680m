@@ -333,9 +333,11 @@ def add_exl3_dummy(tensors, prefix, N, K, bits=4, add_mul1=True, add_mcg=False):
 
 
 def build_synthetic_fixture(out_dir, codebook_cfg="mul1", per_tensor_mul1=True,
-                            inject_mcg_tensor=False, nonuniform_expert=False, head_bits=4):
+                            inject_mcg_tensor=False, nonuniform_expert=False, head_bits=4,
+                            fused_kda=False, single_shard=False, vocab_size=256, head_pad_n=None):
     os.makedirs(out_dir, exist_ok=True)
-    H, V, L, heads, head_dim = 256, 256, 4, 2, 128
+    H, V, L, heads, head_dim = 256, vocab_size, 4, 2, 128
+    head_n = head_pad_n if head_pad_n is not None else V
     dense_ff, moe_ff, E, K = 512, 256, 8, 2
     q_lora, kv_lora, qk_nope, qk_rope, v_dim = 256, 512, 128, 64, 128
     cfg = {
@@ -381,7 +383,7 @@ def build_synthetic_fixture(out_dir, codebook_cfg="mul1", per_tensor_mul1=True,
     rows = (np.arange(V, dtype=np.float32)[:, None] + 1.0) * 0.01 + np.arange(H, dtype=np.float32)[None, :] * 0.001
     tensors["model.word_embeddings.weight"] = ("BF16", (V, H), f32_to_bf16_bytes(rows))
     tensors["model.norm.weight"] = ("BF16", (H,), f32_to_bf16_bytes(np.ones(H, np.float32)))
-    add_exl3_dummy(tensors, "lm_head", V, H, bits=head_bits, add_mul1=per_tensor_mul1, add_mcg=inject_mcg_tensor)
+    add_exl3_dummy(tensors, "lm_head", head_n, H, bits=head_bits, add_mul1=per_tensor_mul1, add_mcg=inject_mcg_tensor)
 
     def add_bf16(name, shape, val=0.05):
         arr = np.full(shape, val, dtype=np.float32)
@@ -397,12 +399,50 @@ def build_synthetic_fixture(out_dir, codebook_cfg="mul1", per_tensor_mul1=True,
         add_bf16(p + "post_attention_layernorm.weight", (H,), 1.0)
         if (l + 1) % 4 != 0:
             proj = heads * head_dim
-            for nm in ("q_proj", "k_proj", "v_proj", "f_proj", "g_proj"):
+            # Deterministic non-trivial Q, K, V EXL3 trellises & scales so fused vs separate
+            # equivalence verifies exact Q|K|V segment ordering (not trivial all-zero matrices).
+            rng = np.random.default_rng(1000 + l)
+            KT, NT = H // 16, proj // 16
+            su_shared = np.where(rng.integers(0, 2, size=(H,)) == 0, 1.0, -1.0).astype(np.float16)
+            seg_tr = [rng.integers(-32768, 32768, size=(KT, NT, 16 * 4), dtype=np.int16) for _ in range(3)]
+            seg_sv = [((s + 1) * 0.25 + rng.uniform(0.05, 0.2, size=(proj,))).astype(np.float16) for s in range(3)]
+            if fused_kda:
+                tr_cat = np.ascontiguousarray(np.concatenate(seg_tr, axis=1))
+                sv_cat = np.ascontiguousarray(np.concatenate(seg_sv, axis=0))
+                pf = p + "attention.qkv_proj"
+                tensors[f"{pf}.trellis"] = ("I16", tr_cat.shape, tr_cat.tobytes())
+                tensors[f"{pf}.suh"] = ("F16", su_shared.shape, su_shared.tobytes())
+                tensors[f"{pf}.svh"] = ("F16", sv_cat.shape, sv_cat.tobytes())
+                if per_tensor_mul1:
+                    tensors[f"{pf}.mul1"] = ("I32", (1,), np.zeros((1,), dtype=np.int32).tobytes())
+            else:
+                for s, nm in enumerate(("q_proj", "k_proj", "v_proj")):
+                    pf = p + "attention." + nm
+                    tensors[f"{pf}.trellis"] = ("I16", seg_tr[s].shape, seg_tr[s].tobytes())
+                    tensors[f"{pf}.suh"] = ("F16", su_shared.shape, su_shared.tobytes())
+                    tensors[f"{pf}.svh"] = ("F16", seg_sv[s].shape, seg_sv[s].tobytes())
+                    if per_tensor_mul1:
+                        tensors[f"{pf}.mul1"] = ("I32", (1,), np.zeros((1,), dtype=np.int32).tobytes())
+
+            for nm in ("f_proj", "g_proj"):
                 add_exl3_dummy(tensors, p + "attention." + nm, proj, H, bits=4, add_mul1=per_tensor_mul1)
             add_exl3_dummy(tensors, p + "attention.o_proj", H, proj, bits=4, add_mul1=per_tensor_mul1)
             add_bf16(p + "attention.b_proj.weight", (heads, H))
-            for nm in ("q_conv1d", "k_conv1d", "v_conv1d"):
-                add_bf16(p + f"attention.{nm}.weight", (proj, 1, 4))
+
+            # Deterministic non-trivial conv1d weights [proj, 1, 4] per segment (q | k | v)
+            seg_conv = []
+            for s in range(3):
+                ch_idx = np.arange(proj, dtype=np.float32)[:, None, None]
+                tap_idx = np.arange(4, dtype=np.float32)[None, None, :]
+                arr = (0.01 * (l + 1) + 0.1 * (s + 1) + 0.001 * ch_idx + 0.02 * tap_idx).astype(np.float32)
+                seg_conv.append(arr)
+            if fused_kda:
+                c_cat = np.ascontiguousarray(np.concatenate(seg_conv, axis=0))
+                tensors[p + "attention.conv1d.weight"] = ("BF16", c_cat.shape, f32_to_bf16_bytes(c_cat))
+            else:
+                for s, nm in enumerate(("q_conv1d", "k_conv1d", "v_conv1d")):
+                    tensors[p + f"attention.{nm}.weight"] = ("BF16", seg_conv[s].shape, f32_to_bf16_bytes(seg_conv[s]))
+
             add_f32(p + "attention.A_log", (heads,), 0.5)
             add_f32(p + "attention.dt_bias", (proj,), 0.0)
             add_bf16(p + "attention.o_norm.weight", (head_dim,), 1.0)
@@ -432,18 +472,24 @@ def build_synthetic_fixture(out_dir, codebook_cfg="mul1", per_tensor_mul1=True,
                 add_exl3_dummy(tensors, p + f"mlp.experts.{e}.up_proj", moe_ff, H, bits=eb, add_mul1=per_tensor_mul1)
                 add_exl3_dummy(tensors, p + f"mlp.experts.{e}.down_proj", H, moe_ff, bits=eb, add_mul1=per_tensor_mul1)
 
-    shard = "model-00001-of-00001.safetensors"
-    write_safetensors(os.path.join(out_dir, shard), tensors)
     with open(os.path.join(out_dir, "config.json"), "w") as f:
         json.dump(cfg, f)
-    with open(os.path.join(out_dir, "model.safetensors.index.json"), "w") as f:
-        json.dump({"weight_map": {k: shard for k in tensors}}, f)
+    if single_shard:
+        write_safetensors(os.path.join(out_dir, "model.safetensors"), tensors)
+    else:
+        shard = "model-00001-of-00001.safetensors"
+        write_safetensors(os.path.join(out_dir, shard), tensors)
+        with open(os.path.join(out_dir, "model.safetensors.index.json"), "w") as f:
+            json.dump({"weight_map": {k: shard for k in tensors}}, f)
 
 
 def run_cpp_loader_tests(repo_root):
     tmp = tempfile.mkdtemp(prefix="p3t3_ling_test_")
     try:
         good = os.path.join(tmp, "good")
+        good_fused = os.path.join(tmp, "good_fused")
+        good_single = os.path.join(tmp, "good_single")
+        good_padded_head = os.path.join(tmp, "good_padded_head")
         bad_mcg_cfg = os.path.join(tmp, "bad_mcg_cfg")
         bad_mcg_t = os.path.join(tmp, "bad_mcg_t")
         bad_no_mul1 = os.path.join(tmp, "bad_no_mul1")
@@ -451,6 +497,9 @@ def run_cpp_loader_tests(repo_root):
         bad_head6 = os.path.join(tmp, "bad_head6")
 
         build_synthetic_fixture(good)
+        build_synthetic_fixture(good_fused, fused_kda=True)
+        build_synthetic_fixture(good_single, fused_kda=True, single_shard=True)
+        build_synthetic_fixture(good_padded_head, fused_kda=True, single_shard=True, vocab_size=200, head_pad_n=256)
         build_synthetic_fixture(bad_mcg_cfg, codebook_cfg="mcg")
         build_synthetic_fixture(bad_mcg_t, inject_mcg_tensor=True)
         build_synthetic_fixture(bad_no_mul1, codebook_cfg=None, per_tensor_mul1=False)
@@ -466,7 +515,11 @@ def run_cpp_loader_tests(repo_root):
             "-o", bin_path, "-lpthread",
         ]
         subprocess.run(cmd, cwd=repo_root, check=True)
-        subprocess.run([bin_path, good, bad_mcg_cfg, bad_mcg_t, bad_no_mul1, bad_nonunif, bad_head6], check=True)
+        subprocess.run(
+            [bin_path, good, good_fused, good_single, good_padded_head,
+             bad_mcg_cfg, bad_mcg_t, bad_no_mul1, bad_nonunif, bad_head6],
+            check=True,
+        )
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

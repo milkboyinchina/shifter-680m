@@ -262,9 +262,10 @@ void Model::ling_init(const std::filesystem::path &spv) {
   reg("tiles", uint64_t(c.experts + M) * 8u);
   scratch_ = gpu_.alloc(at, "ling scratch");
 
-  // Host-visible IO buffer (logits + input embeddings)
+  // Host-visible IO buffer (logits + input embeddings; reserve padded headN for exl3_gemv)
+  const uint32_t headN = uint32_t(ck_.weight("text.output_head").n);
   ioLogitsOff_ = H * 4u + 256u;
-  ioEmbedOff_ = (ioLogitsOff_ + uint64_t(c.vocab) * 4u + 4095ull) & ~4095ull;
+  ioEmbedOff_ = (ioLogitsOff_ + uint64_t(std::max<uint32_t>(c.vocab, headN)) * 4u + 4095ull) & ~4095ull;
   io_ = gpu_.alloc_host(ioEmbedOff_ + uint64_t(Tmax) * H * 4u, "ling io");
 
   reset();
@@ -509,9 +510,10 @@ void Model::ling_head(uint64_t xLastAddr) {
   gpu_.dispatch(pipe_.at("exl3_quant_1536_r1"), qh, 1u);
   gpu_.barrier();
 
+  const uint32_t headN = uint32_t(hw.n);
   LingExl3GemvPush gh{addr(hw.core), R("exl3_a"), addr(hw.svh), io_.address + ioLogitsOff_, 0,
-                      c.hidden, c.vocab, 0u, 4608u, c.vocab, 0u};
-  gpu_.dispatch(pipe_.at("exl3_gemv_" + std::to_string(hw.exl3Bits)), gh, c.vocab / 128u, 1u);
+                      c.hidden, headN, 0u, 4608u, c.vocab, 0u};
+  gpu_.dispatch(pipe_.at("exl3_gemv_" + std::to_string(hw.exl3Bits)), gh, headN / 128u, 1u);
   gpu_.barrier();
 }
 

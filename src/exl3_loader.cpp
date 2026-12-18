@@ -599,8 +599,8 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
 
   const auto cfgPath = dir / "config.json";
   const auto idxPath = dir / "model.safetensors.index.json";
-  if (!std::filesystem::exists(cfgPath) || !std::filesystem::exists(idxPath))
-    throw Error("EXL3 directory missing config.json or model.safetensors.index.json: " + dir.string());
+  if (!std::filesystem::exists(cfgPath))
+    throw Error("EXL3 directory missing config.json: " + dir.string());
 
   json cfg = json::parse(std::ifstream(cfgPath));
   const json &tc = cfg.contains("text_config") ? cfg["text_config"] : cfg;
@@ -610,6 +610,8 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
     load_exl3_ling_dir(dir);
     return;
   }
+  if (!std::filesystem::exists(idxPath))
+    throw Error("EXL3 directory missing model.safetensors.index.json: " + dir.string());
   if (k.modelType != "qwen4_moe_text")
     throw Error("EXL3 loader currently supports qwen4_moe_text and bailing_hybrid (got " + k.modelType + ")");
 

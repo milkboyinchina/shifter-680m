@@ -16,8 +16,13 @@ void Checkpoint::load_exl3_ling_dir(const std::filesystem::path &dir) {
 
   const auto cfgPath = dir / "config.json";
   const auto idxPath = dir / "model.safetensors.index.json";
-  if (!std::filesystem::exists(cfgPath) || !std::filesystem::exists(idxPath))
-    throw Error("EXL3 Ling directory missing config.json or model.safetensors.index.json: " + dir.string());
+  const auto singlePath = dir / "model.safetensors";
+  if (!std::filesystem::exists(cfgPath))
+    throw Error("EXL3 Ling directory missing config.json: " + dir.string());
+  const bool hasIdx = std::filesystem::exists(idxPath);
+  const bool hasSingle = std::filesystem::exists(singlePath);
+  if (!hasIdx && !hasSingle)
+    throw Error("EXL3 Ling directory missing model.safetensors.index.json and model.safetensors: " + dir.string());
 
   json cfg = json::parse(std::ifstream(cfgPath));
   const json &tc = cfg.contains("text_config") ? cfg["text_config"] : cfg;
@@ -91,11 +96,15 @@ void Checkpoint::load_exl3_ling_dir(const std::filesystem::path &dir) {
   for (uint32_t i = 0; i < c.layers; ++i)
     c.fullAttention.push_back(((i + 1u) % grp == 0u) || (i >= fullEnd));
 
-  // Open & mmap all safetensors shards
-  json idx = json::parse(std::ifstream(idxPath));
+  // Open & mmap all safetensors shards (indexed multi-shard or single-shard model.safetensors)
   std::set<std::string> shardFiles;
-  for (auto &[tname, fname] : idx["weight_map"].items())
-    shardFiles.insert(fname.get<std::string>());
+  if (hasIdx) {
+    json idx = json::parse(std::ifstream(idxPath));
+    for (auto &[tname, fname] : idx["weight_map"].items())
+      shardFiles.insert(fname.get<std::string>());
+  } else {
+    shardFiles.insert("model.safetensors");
+  }
 
   StStore st;
   size_ = 0;
@@ -263,14 +272,19 @@ void Checkpoint::load_exl3_ling_dir(const std::filesystem::path &dir) {
     uint32_t headBits = uint32_t(tr.shape[2] / 16u);
     if (headBits < 3u || headBits > 5u)
       throw Error("EXL3 Ling lm_head bitrate must be 3, 4, or 5 (got " + std::to_string(headBits) + ")");
+    uint32_t headK = uint32_t(tr.shape[0]) * 16u;
+    uint32_t headN = uint32_t(tr.shape[1]) * 16u;
+    if (headK != c.hidden || headN < c.vocab || (headN % 128u) != 0u)
+      throw Error("EXL3 Ling lm_head trellis shape mismatch (K=" + std::to_string(headK) +
+                  ", N=" + std::to_string(headN) + ", vocab=" + std::to_string(c.vocab) + ")");
     direct_["text.output_head.trellis"] = {tr.data, tr.size};
     direct_["text.output_head.suh"] = {su.data, su.size};
     direct_["text.output_head.svh"] = {sv.data, sv.size};
     Weight w;
     w.name = "text.output_head";
     w.codec = Codec::EXL3;
-    w.n = c.vocab;
-    w.k = c.hidden;
+    w.n = headN;
+    w.k = headK;
     w.exl3Bits = headBits;
     w.core = "text.output_head.trellis";
     w.suh = "text.output_head.suh";
@@ -357,16 +371,26 @@ void Checkpoint::load_exl3_ling_dir(const std::filesystem::path &dir) {
 
           // Attention: KDA or MLA
           if (!c.fullAttention[L]) {
+            const uint32_t segC = c.heads * c.headDim;
+            const uint32_t C = 3u * segC;
             uint32_t n1 = 0, k1 = 0, n2 = 0, k2 = 0, n3 = 0, k3 = 0;
-            auto wq = read_matrix(hfP + "attention.q_proj", n1, k1);
-            auto wk = read_matrix(hfP + "attention.k_proj", n2, k2);
-            auto wv = read_matrix(hfP + "attention.v_proj", n3, k3);
-            std::vector<float> qkv;
-            qkv.reserve(wq.size() + wk.size() + wv.size());
-            qkv.insert(qkv.end(), wq.begin(), wq.end());
-            qkv.insert(qkv.end(), wk.begin(), wk.end());
-            qkv.insert(qkv.end(), wv.begin(), wv.end());
-            reg_i8(shP + "kda.qkv", qkv.data(), n1 + n2 + n3, k1);
+            const std::string qkvP = hfP + "attention.qkv_proj";
+            if (st.has(qkvP + ".trellis") || st.has(qkvP + ".weight")) {
+              auto wqkv = read_matrix(qkvP, n1, k1);
+              if (n1 != C || k1 != H)
+                throw Error("EXL3 Ling fused attention.qkv_proj shape mismatch on " + qkvP);
+              reg_i8(shP + "kda.qkv", wqkv.data(), n1, k1);
+            } else {
+              auto wq = read_matrix(hfP + "attention.q_proj", n1, k1);
+              auto wk = read_matrix(hfP + "attention.k_proj", n2, k2);
+              auto wv = read_matrix(hfP + "attention.v_proj", n3, k3);
+              std::vector<float> qkv;
+              qkv.reserve(wq.size() + wk.size() + wv.size());
+              qkv.insert(qkv.end(), wq.begin(), wq.end());
+              qkv.insert(qkv.end(), wk.begin(), wk.end());
+              qkv.insert(qkv.end(), wv.begin(), wv.end());
+              reg_i8(shP + "kda.qkv", qkv.data(), n1 + n2 + n3, k1);
+            }
 
             auto wf = read_matrix(hfP + "attention.f_proj", n1, k1);
             reg_i8(shP + "kda.f", wf.data(), n1, k1);
@@ -377,18 +401,30 @@ void Checkpoint::load_exl3_ling_dir(const std::filesystem::path &dir) {
             auto wo = read_matrix(hfP + "attention.o_proj", n1, k1);
             reg_i8(shP + "kda.o", wo.data(), n1, k1);
 
-            // Concatenate q_conv1d, k_conv1d, v_conv1d [2048, 1, 4] -> transposed [4, 6144] BF16
-            auto cq = st.read_f32(hfP + "attention.q_conv1d.weight");
-            auto ck = st.read_f32(hfP + "attention.k_conv1d.weight");
-            auto cv = st.read_f32(hfP + "attention.v_conv1d.weight");
-            const uint32_t C = 3u * c.heads * c.headDim;
-            const uint32_t segC = c.heads * c.headDim;
+            // Fused attention.conv1d.weight [C, 1, 4] (ExLlamaV3 q|k|v order) OR separate q/k/v_conv1d -> [4, C] BF16
             std::vector<float> trC(4u * C);
-            for (uint32_t ch = 0; ch < segC; ++ch) {
-              for (uint32_t t = 0; t < 4u; ++t) {
-                trC[size_t(t) * C + ch] = cq[size_t(ch) * 4u + t];
-                trC[size_t(t) * C + segC + ch] = ck[size_t(ch) * 4u + t];
-                trC[size_t(t) * C + 2u * segC + ch] = cv[size_t(ch) * 4u + t];
+            const std::string fusedConv = hfP + "attention.conv1d.weight";
+            if (st.has(fusedConv)) {
+              const auto &ct = st.at(fusedConv);
+              const bool okShape = (ct.shape.size() == 3u && ct.shape[0] == C && ct.shape[1] == 1u && ct.shape[2] == 4u) ||
+                                   (ct.shape.size() == 2u && ct.shape[0] == C && ct.shape[1] == 4u);
+              if (!okShape)
+                throw Error("EXL3 Ling fused attention.conv1d.weight shape mismatch on " + fusedConv);
+              auto cf = st.read_f32(fusedConv);
+              for (uint32_t ch = 0; ch < C; ++ch) {
+                for (uint32_t t = 0; t < 4u; ++t)
+                  trC[size_t(t) * C + ch] = cf[size_t(ch) * 4u + t];
+              }
+            } else {
+              auto cq = st.read_f32(hfP + "attention.q_conv1d.weight");
+              auto ck = st.read_f32(hfP + "attention.k_conv1d.weight");
+              auto cv = st.read_f32(hfP + "attention.v_conv1d.weight");
+              for (uint32_t ch = 0; ch < segC; ++ch) {
+                for (uint32_t t = 0; t < 4u; ++t) {
+                  trC[size_t(t) * C + ch] = cq[size_t(ch) * 4u + t];
+                  trC[size_t(t) * C + segC + ch] = ck[size_t(ch) * 4u + t];
+                  trC[size_t(t) * C + 2u * segC + ch] = cv[size_t(ch) * 4u + t];
+                }
               }
             }
             reg_bf16(shP + "kda.conv", trC, 4u, C);

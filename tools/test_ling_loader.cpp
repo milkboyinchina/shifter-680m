@@ -29,14 +29,37 @@ static bool expect_throw(const std::filesystem::path &dir, const std::string &su
   }
 }
 
+static bool bytes_equal_nonconstant(const sq::Bytes &a, const sq::Bytes &b, const char *label) {
+  if (a.size != b.size || a.size == 0) {
+    std::fprintf(stderr, "FAIL [%s]: size mismatch (%zu vs %zu)\n", label, a.size, b.size);
+    return false;
+  }
+  if (std::memcmp(a.data, b.data, a.size) != 0) {
+    std::fprintf(stderr, "FAIL [%s]: byte mismatch across %zu bytes\n", label, a.size);
+    return false;
+  }
+  bool allSame = true;
+  for (size_t i = 1; i < a.size; ++i) {
+    if (a.data[i] != a.data[0]) { allSame = false; break; }
+  }
+  if (allSame) {
+    std::fprintf(stderr, "FAIL [%s]: tensor bytes are trivially constant\n", label);
+    return false;
+  }
+  return true;
+}
+
 int main(int argc, char **argv) {
-  if (argc < 7) {
-    std::fprintf(stderr, "usage: %s <good_dir> <bad_mcg_cfg> <bad_mcg_tensor> <bad_no_mul1> <bad_nonunif> <bad_head6>\n", argv[0]);
+  if (argc < 10) {
+    std::fprintf(stderr,
+                 "usage: %s <good_sep> <good_fused> <good_single> <good_padded_head> "
+                 "<bad_mcg_cfg> <bad_mcg_tensor> <bad_no_mul1> <bad_nonunif> <bad_head6>\n",
+                 argv[0]);
     return 2;
   }
   bool ok = true;
 
-  // 1. Positive load test
+  // 1. Positive load + fused KDA (F-01/F-02) + single-shard (F-03) equivalence tests
   try {
     sq::Checkpoint ck(argv[1]);
     const auto &c = ck.config();
@@ -91,17 +114,55 @@ int main(int argc, char **argv) {
       return 1;
     }
     std::printf("PASS [good_load]: loaded 4-layer bailing_hybrid mul1 fixture (embed maxErr=%.6f)\n", maxErr);
+
+    // 1b. Fused KDA (F-01 + F-02) exact byte-for-byte equivalence against separate layout
+    sq::Checkpoint ckFused(argv[2]);
+    sq::Checkpoint ckSingle(argv[3]);
+    for (uint32_t L = 0; L < 3u; ++L) {
+      const std::string p = "text.layers." + std::to_string(L) + ".";
+      const auto &qwS = ck.weight(p + "kda.qkv");
+      const auto &qwF = ckFused.weight(p + "kda.qkv");
+      const auto &qw1 = ckSingle.weight(p + "kda.qkv");
+      if (qwF.codec != sq::Codec::I8 || qwF.n != 768u || qwF.k != 256u ||
+          qw1.codec != sq::Codec::I8 || qw1.n != 768u || qw1.k != 256u ||
+          qwS.n != 768u || qwS.k != 256u) {
+        std::fprintf(stderr, "FAIL [fused_kda]: layer %u kda.qkv metadata mismatch\n", L);
+        return 1;
+      }
+      if (!bytes_equal_nonconstant(ck.tensor(p + "kda.qkv.weight"), ckFused.tensor(p + "kda.qkv.weight"), "fused_qkv_weight") ||
+          !bytes_equal_nonconstant(ck.tensor(p + "kda.qkv.scale_out"), ckFused.tensor(p + "kda.qkv.scale_out"), "fused_qkv_scale") ||
+          !bytes_equal_nonconstant(ck.tensor(p + "kda.conv"), ckFused.tensor(p + "kda.conv"), "fused_conv") ||
+          !bytes_equal_nonconstant(ck.tensor(p + "kda.qkv.weight"), ckSingle.tensor(p + "kda.qkv.weight"), "single_qkv_weight") ||
+          !bytes_equal_nonconstant(ck.tensor(p + "kda.qkv.scale_out"), ckSingle.tensor(p + "kda.qkv.scale_out"), "single_qkv_scale") ||
+          !bytes_equal_nonconstant(ck.tensor(p + "kda.conv"), ckSingle.tensor(p + "kda.conv"), "single_conv")) {
+        return 1;
+      }
+    }
+    std::printf("PASS [fused_kda]: ExLlamaV3 fused qkv_proj + conv1d [C,1,4] bit-identical to separate layout across layers 0..2\n");
+    std::printf("PASS [single_shard]: single-shard model.safetensors (no index) bit-identical to indexed multi-shard\n");
+
+    // 1c. Padded lm_head N check (vocab=200, trellis padded N=256)
+    sq::Checkpoint ckPad(argv[4]);
+    const auto &cp = ckPad.config();
+    const auto &hwp = ckPad.weight("text.output_head");
+    if (cp.vocab != 200u || hwp.n != 256u || hwp.k != 256u || hwp.exl3Bits != 4u) {
+      std::fprintf(stderr, "FAIL [padded_lm_head]: expected vocab=200, head.n=256, head.k=256 (got vocab=%u, n=%llu, k=%llu)\n",
+                   cp.vocab, (unsigned long long)hwp.n, (unsigned long long)hwp.k);
+      return 1;
+    }
+    std::printf("PASS [padded_lm_head]: vocab=%u with padded lm_head trellis N=%llu preserved\n",
+                cp.vocab, (unsigned long long)hwp.n);
   } catch (const std::exception &e) {
     std::fprintf(stderr, "FAIL [good_load]: unexpected exception: %s\n", e.what());
     return 1;
   }
 
   // 2. Negative validation tests
-  ok &= expect_throw(argv[2], "mul1", "reject_mcg_config");
-  ok &= expect_throw(argv[3], "mcg", "reject_mcg_tensor");
-  ok &= expect_throw(argv[4], "mul1", "reject_missing_mul1");
-  ok &= expect_throw(argv[5], "non-uniform", "reject_nonuniform_experts");
-  ok &= expect_throw(argv[6], "lm_head bitrate", "reject_6bit_lm_head");
+  ok &= expect_throw(argv[5], "mul1", "reject_mcg_config");
+  ok &= expect_throw(argv[6], "mcg", "reject_mcg_tensor");
+  ok &= expect_throw(argv[7], "mul1", "reject_missing_mul1");
+  ok &= expect_throw(argv[8], "non-uniform", "reject_nonuniform_experts");
+  ok &= expect_throw(argv[9], "lm_head bitrate", "reject_6bit_lm_head");
 
   return ok ? 0 : 1;
 }
