@@ -510,8 +510,8 @@ void Model::ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, u
   if (lingDflash_) {
     int tapIdx = (L == 4u) ? 0 : (L == 8u) ? 1 : (L == 12u) ? 2 : (L == 16u) ? 3 : (L == 22u) ? 4 : -1;
     if (tapIdx >= 0) {
-      uint64_t dst = scratch_.address + off_.at("dftap") + uint64_t(tapIdx) * lingTmax_ * H * 4u;
-      gpu_.copy(scratch_, off_["x"], scratch_, dst, uint64_t(T) * H * 4u);
+      uint64_t dstOff = off_.at("dftap") + uint64_t(tapIdx) * lingTmax_ * H * 4u;
+      gpu_.copy(scratch_, off_["x"], scratch_, dstOff, uint64_t(T) * H * 4u);
       gpu_.barrier();
     }
   }
