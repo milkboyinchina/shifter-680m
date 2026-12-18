@@ -553,7 +553,13 @@ void Model::ling_prefill(const std::vector<uint32_t> &ids) {
   const uint32_t total = uint32_t(ids.size());
 
   for (uint32_t done = 0; done < total;) {
-    const uint32_t T = std::min<uint32_t>(opt_.chunk, total - done);
+    // Keep per-submit GPU duration well below the 2 s AMDGPU TDR watchdog as MLA KV grows.
+    uint32_t maxT = opt_.chunk;
+    if (pos_ >= 65536u) maxT = std::min<uint32_t>(maxT, 32u);
+    else if (pos_ >= 16384u) maxT = std::min<uint32_t>(maxT, 64u);
+    else if (pos_ >= 4096u) maxT = std::min<uint32_t>(maxT, 128u);
+    else if (pos_ >= 1536u) maxT = std::min<uint32_t>(maxT, 256u);
+    const uint32_t T = std::min<uint32_t>(maxT, total - done);
     float *embDst = reinterpret_cast<float *>(static_cast<uint8_t *>(io_.map) + ioEmbedOff_);
     for (uint32_t t = 0; t < T; ++t)
       embed_token(ids[done + t], embDst + size_t(t) * H);
@@ -565,7 +571,15 @@ void Model::ling_prefill(const std::vector<uint32_t> &ids) {
     uint32_t kdaIdx = 0, mlaIdx = 0;
     for (uint32_t L = 0; L < c.layers; ++L) {
       ling_layer(L, T, pos_, kdaIdx, mlaIdx);
-      if (c.fullAttention[L]) mlaIdx++; else kdaIdx++;
+      if (c.fullAttention[L]) {
+        mlaIdx++;
+        if (L + 1u < c.layers) {
+          gpu_.submit_wait();
+          gpu_.begin();
+        }
+      } else {
+        kdaIdx++;
+      }
     }
     if (done + T == total) {
       ling_head(scratch_.address + off_["x"] + uint64_t(T - 1u) * H * 4u);
