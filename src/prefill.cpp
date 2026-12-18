@@ -534,6 +534,10 @@ void Model::prefill(const std::vector<uint32_t> &ids) {
     qwen4_prefill(ids);
     return;
   }
+  if (isLing_) {
+    ling_prefill(ids);
+    return;
+  }
   const auto &c = ck_.config();
   const uint32_t H = c.hidden;
   if (pos_ + ids.size() > opt_.capacity)

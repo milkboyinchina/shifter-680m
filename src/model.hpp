@@ -105,6 +105,7 @@ public:
   uint32_t max_verify() const { return isInkling_ ? 8u : 5u; }
   bool is_inkling() const { return isInkling_; }
   bool is_qwen4() const { return isQwen4_; }
+  bool is_ling() const { return isLing_; }
   void verify_forward(const std::vector<uint32_t> &tokens,
                       std::vector<std::vector<float>> &outLogits);
   // Commit the first `keep` tokens (1 <= keep <= tokens.size()) from the last
@@ -239,6 +240,17 @@ private:
                             std::vector<std::vector<float>> &outLogits);
   void qwen4_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
                            const std::vector<float> &finalLogits, bool mtpHasFirst);
+  // ---- Ling-3.0-tiny (bailing_hybrid: KDA + MLA + MoE), see ling.hpp
+  void ling_init(const std::filesystem::path &spv);
+  void ling_upload_weights();
+  void ling_linear_i8(const std::string &wname, uint64_t inAddr, uint32_t T,
+                      uint64_t outAddr, bool swiglu = false);
+  void ling_linear_bf16(const std::string &wname, uint64_t inAddr, uint32_t T,
+                        uint64_t outAddr);
+  void ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, uint32_t mlaIdx);
+  void ling_head(uint64_t xLastAddr);
+  std::vector<float> ling_step(uint32_t token, int stopAfter);
+  void ling_prefill(const std::vector<uint32_t> &ids);
   void U32Set(uint32_t expert);
   const vk::Pipeline &sq_pipe(const sq::Weight &w);
   const vk::Pipeline &quant_pipe(uint32_t K, bool swiglu = false, bool inFp16 = false);
@@ -275,6 +287,7 @@ private:
   std::unique_ptr<VisionModel> vision_;
   bool isInkling_ = false;
   bool isQwen4_ = false;
+  bool isLing_ = false;
   uint32_t inkSlots_ = 0;
   uint32_t qsaLayers_ = 0;
   uint64_t pleRingOff_ = 0;

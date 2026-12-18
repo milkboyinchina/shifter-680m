@@ -75,6 +75,12 @@ struct Config {
   std::vector<uint64_t> pleMultipliers;
   std::vector<int64_t> pleHeadOffsets;
   std::vector<int64_t> pleHeadVocabSizes;
+  // Ling-3.0-tiny (bailing_hybrid) fields
+  uint32_t firstKDenseReplace = 0, denseFf = 0;
+  uint32_t qLoraRank = 0, kvLoraRank = 0, qkNopeHeadDim = 0, qkRopeHeadDim = 0, vHeadDim = 0;
+  uint32_t nGroup = 1, topkGroup = 1, numSharedExperts = 0;
+  float kdaLowerBound = 0.0f;
+  bool kdaSafeGate = false, ropeInterleave = false, mlaHeadGate = false;
 };
 
 class Checkpoint {
@@ -118,6 +124,7 @@ private:
   void parse_header();
   void parse_map(const std::string &json);
   void load_exl3_dir(const std::filesystem::path &dir);
+  void load_exl3_ling_dir(const std::filesystem::path &dir);
 
   struct MappedFile {
     int fd = -1;
@@ -135,6 +142,9 @@ private:
   uint32_t exl3EmbedGroups_ = 0;
   uint32_t exl3EmbedK_ = 0;
   std::vector<float> exl3EmbedSigns_;
+  // Unquantized mmap'd embedding fallback (e.g. Ling BF16/FP16/F32 word_embeddings.weight)
+  const uint8_t *exl3EmbedRaw_ = nullptr;
+  std::string exl3EmbedRawDtype_;
 
   const uint8_t *base_ = nullptr;
   std::size_t size_ = 0;

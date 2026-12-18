@@ -1,0 +1,85 @@
+#version 460
+// Ling-3.0-tiny (bailing_hybrid) MLA prep: interleaved RoPE on q_rot & k_pe +
+// RMSNorm on c_kv + compressed FP16 KV cache write [pos0 + t, 0..kvLora+ropeDim).
+// Grid: (T, heads + 1, 1), local_size_x = 256.
+//   gy < heads: applies interleaved RoPE in-place to q[t, gy, nopeDim .. nopeDim+ropeDim).
+//   gy == heads: RMSNorms kv_raw[t, 0..kvLora) with kvNormW (BF16) -> FP16 kvCache[pos, 0..kvLora),
+//                and applies interleaved RoPE to kv_raw[t, kvLora..kvLora+ropeDim) -> FP16 kvCache[pos, kvLora..).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t q, kvRaw, kvNormW, kvCache;
+  uint heads, nopeDim, ropeDim, kvLora, kvRawStride, pos0;
+  float eps, theta;
+} p;
+
+shared float red[8];
+shared float tmpRot[64];
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  uint gy = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  uint pos = p.pos0 + t;
+  uint halfR = p.ropeDim >> 1u; // 32
+
+  if (gy < p.heads) {
+    // Interleaved RoPE on q_rot[t, gy, 0..ropeDim) in-place:
+    // q_even = q[2i], q_odd = q[2i+1]; out[i] = q_even*cos - q_odd*sin, out[halfR+i] = q_odd*cos + q_even*sin
+    uint qDim = p.nopeDim + p.ropeDim;
+    uint64_t qBase = p.q + (uint64_t(t) * p.heads * qDim + uint64_t(gy) * qDim + p.nopeDim) * 4u;
+    F32 Q = F32(qBase);
+    if (tid < halfR) {
+      float qe = Q.v[2u * tid];
+      float qo = Q.v[2u * tid + 1u];
+      float ang = float(pos) * pow(p.theta, -float(2u * tid) / float(p.ropeDim));
+      float c = cos(ang), s = sin(ang);
+      tmpRot[tid] = qe * c - qo * s;
+      tmpRot[halfR + tid] = qo * c + qe * s;
+    }
+    barrier();
+    if (tid < p.ropeDim) Q.v[tid] = tmpRot[tid];
+    return;
+  }
+
+  // gy == heads: RMSNorm c_kv[0..kvLora) and RoPE k_pe[0..ropeDim) -> FP16 kvCache[pos, 0..kvLora+ropeDim)
+  uint kvRow = p.kvLora + p.ropeDim; // 576
+  F32 KVR = F32(p.kvRaw + uint64_t(t) * p.kvRawStride * 4u);
+  uint64_t cacheBase = p.kvCache + uint64_t(pos) * kvRow * 2u;
+
+  float s = 0.0;
+  for (uint i = tid; i < p.kvLora; i += 256u) {
+    float v = KVR.v[i];
+    s += v * v;
+  }
+  s = subgroupAdd(s);
+  if (subgroupElect()) red[gl_SubgroupID] = s;
+  barrier();
+  float tot = subgroupAdd(gl_SubgroupInvocationID < 8u ? red[gl_SubgroupInvocationID] : 0.0);
+  float inv = inversesqrt(tot / float(p.kvLora) + p.eps);
+
+  // Pack pairs of FP16 into uint32 (V1U = uint16_t* or U32 = uint32_t*)
+  for (uint i = tid; i < (p.kvLora >> 1u); i += 256u) {
+    uint c0 = 2u * i, c1 = c0 + 1u;
+    uint bw = U32(p.kvNormW).v[i];
+    float w0 = uintBitsToFloat(bw << 16);
+    float w1 = uintBitsToFloat(bw & 0xFFFF0000u);
+    float y0 = KVR.v[c0] * inv * w0;
+    float y1 = KVR.v[c1] * inv * w1;
+    U32(cacheBase).v[i] = packHalf2x16(vec2(y0, y1));
+  }
+
+  if (tid < halfR) {
+    float ke = KVR.v[p.kvLora + 2u * tid];
+    float ko = KVR.v[p.kvLora + 2u * tid + 1u];
+    float ang = float(pos) * pow(p.theta, -float(2u * tid) / float(p.ropeDim));
+    float c = cos(ang), s2 = sin(ang);
+    tmpRot[tid] = ke * c - ko * s2;
+    tmpRot[halfR + tid] = ko * c + ke * s2;
+  }
+  barrier();
+  if (tid < halfR) {
+    U32(cacheBase + uint64_t(p.kvLora) * 2u).v[tid] =
+        packHalf2x16(vec2(tmpRot[2u * tid], tmpRot[2u * tid + 1u]));
+  }
+}

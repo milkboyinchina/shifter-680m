@@ -46,6 +46,7 @@ from compaction import (  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 QWEN_EOS = (248046, 248044)     # <|im_end|>, <|endoftext|>
 INKLING_EOS = (200006, 199999)  # <|content_model_end_sampling|>, <|endoftext|>
+LING_EOS = (156895,)            # <|endoftext|> (inclusionAI/Ling-3.0-tiny)
 QWEN4_IMAGE_TOKEN_ID = 248056   # <|image_pad|>
 DEFAULT_IMAGE_MIN_PIXELS = 65536
 DEFAULT_IMAGE_MAX_TOKENS = 4096
@@ -1428,7 +1429,12 @@ class Model:
             mtype = str(cfg.get("model_type", "")).lower()
             self.is_inkling = False
             self.is_qwen4 = ("qwen4" in mtype)
-            self.eos = QWEN_EOS
+            self.is_ling = (mtype == "bailing_hybrid")
+            if self.is_ling:
+                eos_cfg = cfg.get("eos_token_id", LING_EOS[0])
+                self.eos = tuple(eos_cfg) if isinstance(eos_cfg, (list, tuple)) else (int(eos_cfg),)
+            else:
+                self.eos = QWEN_EOS
             from tokenizers import Tokenizer
             tok_path = os.path.join(args.model, "tokenizer.json")
             if not os.path.isfile(tok_path):
@@ -1447,6 +1453,7 @@ class Model:
             arch = g.meta.get("general.architecture", "")
             self.is_inkling = (arch == "inkling2_loop")
             self.is_qwen4 = (arch == "qwen4exp")
+            self.is_ling = False
             self.eos = INKLING_EOS if self.is_inkling else QWEN_EOS
             self.tok = _load_tokenizer(g, args.model)
             if "resources.text.chat_template.jinja" in g.table:

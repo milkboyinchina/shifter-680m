@@ -1,0 +1,128 @@
+#version 460
+// Ling-3.0-tiny (bailing_hybrid) KDA per-k-channel gated delta recurrence (RDNA2-safe).
+// Handles 1..T tokens in a single pass (reads/writes state S once per head).
+// Grid = (heads = 16), local_size_x = 512 (16 Wave32s/WG):
+//   each wave owns 8 columns (jl = lane & 7) split into 4 parts (part = lane >> 3,
+//   i0 = part * 32), reducing kv and o in-wave via subgroupShuffleXor(8, 16).
+// Per-k-channel decay (safe_gate when lowerBound < 0, else softplus):
+//   log_g[h, i] = lowerBound * sigmoid(exp(A_log[h]) * (f[t, h, i] + dt_bias[h, i]))
+//   g[h, i]     = exp(log_g[h, i])
+//   S[h, i, j]  = S[h, i, j] * g[h, i]
+//   delta[j]    = (v[j] - sum_i k[i] * S[h, i, j]) * sigmoid(b[t, h])
+//   S[h, i, j] += k[i] * delta[j]
+//   o[j]        = sum_i q[i] * S[h, i, j]
+// Fused RMSNorm(o, o_norm.weight, eps) * sigmoid(gOut[t, h, j]).
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 512) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t qkv, fIn, bIn, alog, dtb, stateIn, stateOut, out_, normW, gOut;
+  uint heads, T, C, fStride, bStride, gStride;
+  float eps, lowerBound;
+} p;
+
+shared float kq[256];
+shared float gd[128];
+shared float oBuf[128];
+
+void main() {
+  uint h = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint jl = lane & 7u, part = lane >> 3u;
+  uint j = sg * 8u + jl;
+  uint i0 = part * 32u;
+
+  float aExp = exp(F32(p.alog).v[h]);
+  uint64_t hOff = (uint64_t(h) * 16384u + uint64_t(i0) * 128u + uint64_t(j)) * 4u;
+  F32 SIn = F32(p.stateIn + hOff);
+  F32 SOut = F32(p.stateOut + hOff);
+
+  float s[32];
+  [[unroll]] for (uint m = 0u; m < 8u; ++m) {
+    uint b0 = m * 4u;
+    s[b0 + 0u] = SIn.v[(b0 + 0u) * 128u];
+    s[b0 + 1u] = SIn.v[(b0 + 1u) * 128u];
+    s[b0 + 2u] = SIn.v[(b0 + 2u) * 128u];
+    s[b0 + 3u] = SIn.v[(b0 + 3u) * 128u];
+  }
+
+  for (uint t = 0u; t < p.T; ++t) {
+    F32 qkv = F32(p.qkv + uint64_t(t) * p.C * 4u);
+    if (tid < 128u) {
+      kq[tid] = qkv.v[h * 128u + tid];
+      kq[128u + tid] = qkv.v[p.heads * 128u + h * 128u + tid];
+      float fv = F32(p.fIn + uint64_t(t) * p.fStride * 4u).v[h * 128u + tid];
+      float dv = F32(p.dtb).v[h * 128u + tid];
+      float x = fv + dv;
+      float logG = (p.lowerBound < 0.0) ? (p.lowerBound * sigmoid(aExp * x))
+                                        : (-aExp * softplus(x));
+      gd[tid] = exp(logG);
+    }
+    barrier();
+
+    float beta = sigmoid(F32(p.bIn + uint64_t(t) * p.bStride * 4u).v[h]);
+
+    float kv0 = 0.0, kv1 = 0.0, kv2 = 0.0, kv3 = 0.0;
+    [[unroll]] for (uint m = 0u; m < 8u; ++m) {
+      uint b0 = m * 4u;
+      s[b0 + 0u] *= gd[i0 + b0 + 0u];
+      s[b0 + 1u] *= gd[i0 + b0 + 1u];
+      s[b0 + 2u] *= gd[i0 + b0 + 2u];
+      s[b0 + 3u] *= gd[i0 + b0 + 3u];
+      kv0 = fma(kq[128u + i0 + b0 + 0u], s[b0 + 0u], kv0);
+      kv1 = fma(kq[128u + i0 + b0 + 1u], s[b0 + 1u], kv1);
+      kv2 = fma(kq[128u + i0 + b0 + 2u], s[b0 + 2u], kv2);
+      kv3 = fma(kq[128u + i0 + b0 + 3u], s[b0 + 3u], kv3);
+    }
+    float kv = (kv0 + kv1) + (kv2 + kv3);
+    kv += subgroupShuffleXor(kv, 8u);
+    kv += subgroupShuffleXor(kv, 16u);
+    float v = qkv.v[2u * p.heads * 128u + h * 128u + j];
+    float delta = (v - kv) * beta;
+
+    float o0 = 0.0, o1 = 0.0, o2 = 0.0, o3 = 0.0;
+    [[unroll]] for (uint m = 0u; m < 8u; ++m) {
+      uint b0 = m * 4u;
+      s[b0 + 0u] = fma(kq[128u + i0 + b0 + 0u], delta, s[b0 + 0u]);
+      s[b0 + 1u] = fma(kq[128u + i0 + b0 + 1u], delta, s[b0 + 1u]);
+      s[b0 + 2u] = fma(kq[128u + i0 + b0 + 2u], delta, s[b0 + 2u]);
+      s[b0 + 3u] = fma(kq[128u + i0 + b0 + 3u], delta, s[b0 + 3u]);
+      if (p.out_ != uint64_t(0)) {
+        o0 = fma(kq[i0 + b0 + 0u], s[b0 + 0u], o0);
+        o1 = fma(kq[i0 + b0 + 1u], s[b0 + 1u], o1);
+        o2 = fma(kq[i0 + b0 + 2u], s[b0 + 2u], o2);
+        o3 = fma(kq[i0 + b0 + 3u], s[b0 + 3u], o3);
+      }
+    }
+    if (p.out_ != uint64_t(0)) {
+      float o = (o0 + o1) + (o2 + o3);
+      o += subgroupShuffleXor(o, 8u);
+      o += subgroupShuffleXor(o, 16u);
+      if (part == 0u) oBuf[j] = o;
+      barrier();
+      if (sg == 0u) {
+        vec4 xv = vec4(oBuf[lane * 4u + 0u], oBuf[lane * 4u + 1u],
+                       oBuf[lane * 4u + 2u], oBuf[lane * 4u + 3u]);
+        float ss = subgroupAdd(dot(xv, xv));
+        float inv = inversesqrt(ss * (1.0 / 128.0) + p.eps);
+        uvec2 ws = V2U(p.normW).v[lane];
+        vec4 w4 = vec4(uintBitsToFloat(ws.x << 16), uintBitsToFloat(ws.x & 0xFFFF0000u),
+                       uintBitsToFloat(ws.y << 16), uintBitsToFloat(ws.y & 0xFFFF0000u));
+        uint64_t gOff = uint64_t(t) * p.gStride * 4u + uint64_t(h) * 128u * 4u;
+        uint64_t oOff = uint64_t(t) * p.heads * 128u * 4u + uint64_t(h) * 128u * 4u;
+        vec4 gv = F4(p.gOut + gOff).v[lane];
+        vec4 sgv = vec4(1.0) / (vec4(1.0) + exp(-gv));
+        F4(p.out_ + oOff).v[lane] = xv * inv * w4 * sgv;
+      }
+    }
+    barrier();
+  }
+
+  [[unroll]] for (uint m = 0u; m < 8u; ++m) {
+    uint b0 = m * 4u;
+    SOut.v[(b0 + 0u) * 128u] = s[b0 + 0u];
+    SOut.v[(b0 + 1u) * 128u] = s[b0 + 1u];
+    SOut.v[(b0 + 2u) * 128u] = s[b0 + 2u];
+    SOut.v[(b0 + 3u) * 128u] = s[b0 + 3u];
+  }
+}

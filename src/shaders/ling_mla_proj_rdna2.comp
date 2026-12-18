@@ -1,0 +1,75 @@
+#version 460
+// Ling-3.0-tiny (bailing_hybrid) MLA per-head matrix absorption & output projection (RDNA2-safe).
+// MODE == 0 (ABSORB_Q):
+//   q_abs[t, h, c] = sum_{d=0..nopeDim-1} q[t, h, d] * W_UK_T[h, c, d]  (c in 0..kvLora-1)
+//   q_abs[t, h, kvLora + r] = q[t, h, nopeDim + r]                      (r in 0..ropeDim-1)
+//   Grid: (heads * (kvLora/32 + 1), T, 1), local_size_x = 32 (1 Wave32 per 32-col block).
+//   W_UK_T is FP16 [heads, kvLora, nopeDim] (transposed at load time for coalesced dot).
+// MODE == 1 (PROJECT_V_GATE):
+//   o[t, h, d] = (sum_{c=0..kvLora-1} o_lat[t, h, c] * W_UV[h, d, c]) * sigmoid(g_gate[t, h])
+//   Grid: (heads * (vDim/32), T, 1), local_size_x = 32.
+//   W_UV is FP16 [heads, vDim, kvLora].
+#include "common.glsl"
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint MODE = 0; // 0 = ABSORB_Q, 1 = PROJECT_V_GATE
+layout(push_constant, scalar) uniform P {
+  uint64_t inp, W, gate, out_;
+  uint heads, nopeDim, ropeDim, kvLora, vDim, gateStride;
+} p;
+
+void main() {
+  uint lane = gl_LocalInvocationID.x;
+  uint t = gl_WorkGroupID.y;
+
+  if (MODE == 0u) {
+    uint blocksPerHead = (p.kvLora >> 5u) + 1u; // 16 + 1 = 17
+    uint h = gl_WorkGroupID.x / blocksPerHead;
+    uint blk = gl_WorkGroupID.x % blocksPerHead;
+    uint qDim = p.nopeDim + p.ropeDim;
+    uint absDim = p.kvLora + p.ropeDim;
+    uint64_t qBase = p.inp + (uint64_t(t) * p.heads * qDim + uint64_t(h) * qDim) * 4u;
+    uint64_t oBase = p.out_ + (uint64_t(t) * p.heads * absDim + uint64_t(h) * absDim) * 4u;
+
+    if (blk == (p.kvLora >> 5u)) {
+      // Copy q_rot[0..ropeDim) into q_abs[kvLora..kvLora+ropeDim)
+      F32 Q = F32(qBase + uint64_t(p.nopeDim) * 4u);
+      F32 O = F32(oBase + uint64_t(p.kvLora) * 4u);
+      for (uint r = lane; r < p.ropeDim; r += 32u) O.v[r] = Q.v[r];
+      return;
+    }
+
+    uint c = blk * 32u + lane;
+    F4 Q4 = F4(qBase);
+    V2U W2 = V2U(p.W + (uint64_t(h) * p.kvLora + uint64_t(c)) * p.nopeDim * 2u);
+    float acc = 0.0;
+    uint d4 = p.nopeDim >> 2u;
+    for (uint i = 0u; i < d4; ++i) {
+      vec4 qv = Q4.v[i];
+      uvec2 wp = W2.v[i];
+      vec4 wv = vec4(unpackHalf2x16(wp.x), unpackHalf2x16(wp.y));
+      acc += dot(qv, wv);
+    }
+    F32(oBase).v[c] = acc;
+  } else {
+    uint blocksPerHead = p.vDim >> 5u; // 4
+    uint h = gl_WorkGroupID.x / blocksPerHead;
+    uint blk = gl_WorkGroupID.x % blocksPerHead;
+    uint d = blk * 32u + lane;
+    uint64_t latBase = p.inp + (uint64_t(t) * p.heads * p.kvLora + uint64_t(h) * p.kvLora) * 4u;
+    uint64_t oBase = p.out_ + (uint64_t(t) * p.heads * p.vDim + uint64_t(h) * p.vDim) * 4u;
+    F4 L4 = F4(latBase);
+    V2U W2 = V2U(p.W + (uint64_t(h) * p.vDim + uint64_t(d)) * p.kvLora * 2u);
+    float acc = 0.0;
+    uint c4 = p.kvLora >> 2u;
+    for (uint i = 0u; i < c4; ++i) {
+      vec4 lv = L4.v[i];
+      uvec2 wp = W2.v[i];
+      vec4 wv = vec4(unpackHalf2x16(wp.x), unpackHalf2x16(wp.y));
+      acc += dot(lv, wv);
+    }
+    float g = (p.gate != uint64_t(0))
+                  ? sigmoid(F32(p.gate + uint64_t(t) * p.gateStride * 4u).v[h])
+                  : 1.0;
+    F32(oBase).v[d] = acc * g;
+  }
+}

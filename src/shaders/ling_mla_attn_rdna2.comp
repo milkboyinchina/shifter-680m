@@ -1,0 +1,76 @@
+#version 460
+// Ling-3.0-tiny (bailing_hybrid) matrix-absorbed causal MLA attention (RDNA2-safe).
+// Attends q_abs[t, h, 0..575] over compressed FP16 KV cache kvCache[0..pos0+t, 0..575]
+// (kvLora=512, ropeDim=64 -> absDim=576), outputting o_lat[t, h, 0..511] (FP32).
+// Grid: (heads, T, 1), local_size_x = 256 (8 Wave32s).
+// Each thread owns 2 latent output dims (tid, tid+256) in registers with online softmax.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t qAbs, kvCache, oLat;
+  uint heads, kvLora, ropeDim, pos0;
+  float scale;
+} p;
+
+shared float sQ[576];
+shared float red[8];
+
+void main() {
+  uint h = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  uint absDim = p.kvLora + p.ropeDim; // 576
+  uint nPos = p.pos0 + t + 1u;
+
+  F32 Q = F32(p.qAbs + (uint64_t(t) * p.heads * absDim + uint64_t(h) * absDim) * 4u);
+  for (uint i = tid; i < absDim; i += 256u) sQ[i] = Q.v[i];
+  barrier();
+
+  float q0 = sQ[tid];
+  float q1 = sQ[tid + 256u];
+  float q2 = (tid < p.ropeDim) ? sQ[p.kvLora + tid] : 0.0;
+
+  float m = -1e30;
+  float l = 0.0;
+  float acc0 = 0.0;
+  float acc1 = 0.0;
+
+  for (uint pos = 0u; pos < nPos; ++pos) {
+    uint64_t row = p.kvCache + uint64_t(pos) * absDim * 2u;
+    // Unpack 2 FP16 values at tid and tid+256 (each pair packed in uint32)
+    uint p0 = U32(row).v[tid >> 1u];
+    vec2 h0 = unpackHalf2x16(p0);
+    float k0 = ((tid & 1u) == 0u) ? h0.x : h0.y;
+
+    uint p1 = U32(row).v[(tid + 256u) >> 1u];
+    vec2 h1 = unpackHalf2x16(p1);
+    float k1 = ((tid & 1u) == 0u) ? h1.x : h1.y;
+
+    float part = q0 * k0 + q1 * k1;
+    if (tid < p.ropeDim) {
+      uint p2 = U32(row + uint64_t(p.kvLora) * 2u).v[tid >> 1u];
+      vec2 h2 = unpackHalf2x16(p2);
+      float k2 = ((tid & 1u) == 0u) ? h2.x : h2.y;
+      part += q2 * k2;
+    }
+
+    float sgSum = subgroupAdd(part);
+    if (subgroupElect()) red[gl_SubgroupID] = sgSum;
+    barrier();
+    float score = subgroupAdd(gl_SubgroupInvocationID < 8u ? red[gl_SubgroupInvocationID] : 0.0) * p.scale;
+    barrier();
+
+    float mNew = max(m, score);
+    float alpha = exp(m - mNew);
+    float w = exp(score - mNew);
+    l = l * alpha + w;
+    acc0 = acc0 * alpha + w * k0;
+    acc1 = acc1 * alpha + w * k1;
+    m = mNew;
+  }
+
+  float invL = (l > 0.0) ? (1.0 / l) : 0.0;
+  F32 O = F32(p.oLat + (uint64_t(t) * p.heads * p.kvLora + uint64_t(h) * p.kvLora) * 4u);
+  O.v[tid] = acc0 * invL;
+  O.v[tid + 256u] = acc1 * invL;
+}

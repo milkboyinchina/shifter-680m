@@ -368,6 +368,23 @@ void perm32_cols(float *mat, uint32_t N, uint32_t headDim) {
 } // namespace
 
 bool Checkpoint::embed_exl3(uint32_t token, float *dst) const {
+  if (exl3EmbedRaw_) {
+    if (token >= config_.vocab) throw Error("token id out of range");
+    const uint32_t H = config_.hidden;
+    if (exl3EmbedRawDtype_ == "BF16") {
+      const auto *p = reinterpret_cast<const uint16_t *>(exl3EmbedRaw_) + size_t(token) * H;
+      for (uint32_t i = 0; i < H; ++i) dst[i] = bf16_to_f32(p[i]);
+    } else if (exl3EmbedRawDtype_ == "F16") {
+      const auto *p = reinterpret_cast<const uint16_t *>(exl3EmbedRaw_) + size_t(token) * H;
+      for (uint32_t i = 0; i < H; ++i) dst[i] = f16_to_f32(p[i]);
+    } else if (exl3EmbedRawDtype_ == "F32") {
+      const auto *p = reinterpret_cast<const float *>(exl3EmbedRaw_) + size_t(token) * H;
+      std::memcpy(dst, p, size_t(H) * sizeof(float));
+    } else {
+      throw Error("EXL3 unsupported raw embedding dtype: " + exl3EmbedRawDtype_);
+    }
+    return true;
+  }
   if (!exl3EmbedTrellis_) return false;
   if (token >= config_.vocab) throw Error("token id out of range");
   const auto &lut = mul1_lut();
@@ -589,8 +606,12 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
   const json &tc = cfg.contains("text_config") ? cfg["text_config"] : cfg;
   Config &k = config_;
   k.modelType = tc.value("model_type", "qwen4_moe_text");
+  if (k.modelType == "bailing_hybrid") {
+    load_exl3_ling_dir(dir);
+    return;
+  }
   if (k.modelType != "qwen4_moe_text")
-    throw Error("EXL3 loader currently supports qwen4_moe_text (got " + k.modelType + ")");
+    throw Error("EXL3 loader currently supports qwen4_moe_text and bailing_hybrid (got " + k.modelType + ")");
 
   k.hidden = tc["hidden_size"];
   k.layers = tc["num_hidden_layers"];
@@ -1067,3 +1088,5 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
 }
 
 } // namespace sq
+
+#include "exl3_ling.hpp"

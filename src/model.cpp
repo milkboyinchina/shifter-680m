@@ -58,6 +58,7 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   const auto &c = ck_.config();
   isInkling_ = (c.modelType == "inkling2_loop_text");
   isQwen4_ = (c.modelType == "qwen4_moe_text");
+  isLing_ = (c.modelType == "bailing_hybrid");
   if (isInkling_) {
     if (opt_.draft.empty() && (opt_.mtp || opt_.specK > 0)) {
       auto cand = gguf.parent_path() / "Inkling-2-Mini-DSpark.gguf";
@@ -68,6 +69,10 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   }
   if (isQwen4_) {
     qwen4_init(spv);
+    return;
+  }
+  if (isLing_) {
+    ling_init(spv);
     return;
   }
   auto mk = [&](const char *name, uint32_t push, std::vector<uint32_t> spec = {}) {
@@ -840,6 +845,8 @@ uint32_t Model::kv_slice_count() const {
   uint32_t attnLayers = 0;
   for (bool full : c.fullAttention)
     attnLayers += full;
+  if (isLing_)
+    return attnLayers;
   return (attnLayers + (mtpEnabled_ ? 1u : 0u)) * 2 * c.kvHeads;
 }
 
@@ -1428,6 +1435,8 @@ std::vector<float> Model::step(uint32_t token, int stopAfter) {
     return inkling_step(token, stopAfter);
   if (isQwen4_)
     return qwen4_step(token, stopAfter);
+  if (isLing_)
+    return ling_step(token, stopAfter);
   const auto &c = ck_.config();
   if (pos_ >= opt_.capacity)
     throw sq::Error("context capacity exhausted");
@@ -1489,3 +1498,5 @@ std::vector<float> Model::step(uint32_t token, int stopAfter) {
 }
 
 } // namespace eng
+
+#include "ling.hpp"
