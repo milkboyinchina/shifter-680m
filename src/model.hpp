@@ -300,6 +300,7 @@ private:
   bool isInkling_ = false;
   bool isQwen4_ = false;
   bool isLing_ = false;
+  bool lingMlaLegacy_ = false;
   uint32_t inkSlots_ = 0;
   uint32_t qsaLayers_ = 0;
   uint64_t pleRingOff_ = 0;

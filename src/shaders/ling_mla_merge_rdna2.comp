@@ -1,0 +1,48 @@
+#version 460
+// Merge decode split-K partials [S, heads, 514] into oLat[heads, kvLora].
+// Grid: (heads, 1, 1), local_size_x = 256 (two latent dims per thread).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t part, oLat;
+  uint heads, kvLora, splits;
+} p;
+
+void main() {
+  uint h = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint64_t outBase = p.oLat + (uint64_t(h) * p.kvLora) * 4u;
+
+  float mMax = -1e30;
+  for (uint s = 0u; s < p.splits; ++s) {
+    uint base = uint((uint64_t(s) * p.heads + h) * 514u);
+    float ms = F32(p.part).v[base];
+    if (ms > -1e29) mMax = max(mMax, ms);
+  }
+
+  float denom = 0.0;
+  if (mMax > -1e29) {
+    for (uint s = 0u; s < p.splits; ++s) {
+      uint base = uint((uint64_t(s) * p.heads + h) * 514u);
+      float ms = F32(p.part).v[base];
+      if (ms > -1e29)
+        denom += F32(p.part).v[base + 1u] * exp(ms - mMax);
+    }
+  }
+  float invL = (denom > 0.0) ? 1.0 / denom : 0.0;
+
+  float acc0 = 0.0;
+  float acc1 = 0.0;
+  for (uint s = 0u; s < p.splits; ++s) {
+    uint base = uint((uint64_t(s) * p.heads + h) * 514u);
+    float ms = F32(p.part).v[base];
+    if (ms <= -1e29) continue;
+    // Partial acc is sum(exp(score-m_s) * row); l_s belongs only in denom.
+    float w = exp(ms - mMax) * invL;
+    acc0 = fma(w, F32(p.part).v[base + 2u + tid], acc0);
+    acc1 = fma(w, F32(p.part).v[base + 2u + tid + 256u], acc1);
+  }
+
+  F32(outBase).v[tid] = acc0;
+  F32(outBase).v[tid + 256u] = acc1;
+}

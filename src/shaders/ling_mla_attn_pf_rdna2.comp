@@ -1,0 +1,99 @@
+#version 460
+// Ling-3.0-tiny prefill MLA attention: 16 heads x BM=2 queries per workgroup.
+// One Wave32 per head; each lane owns 18 dimensions (32 * 18 = 576). A 16-row
+// compressed KV block is staged once and shared by every head and query.
+// Exact causal masking is pos <= pos0 + t; T tails are handled by queries.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 512) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t qAbs, kvCache, oLat;
+  uint heads, kvLora, ropeDim, pos0, T;
+  float scale;
+} p;
+
+const uint BM = 2u;
+const uint BN = 16u;
+const uint ABS = 576u;
+const uint STRIDE = 580u; // 576 + 4: bank-conflict-safe row stride
+shared float sKV[BN][STRIDE];
+
+void main() {
+  uint tile = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint h = sg;
+  uint t0 = tile * BM;
+  uint queries = (t0 < p.T) ? min(BM, p.T - t0) : 0u;
+  if (queries == 0u) return;
+
+  uint nPos[2];
+  float m[2];
+  float l[2];
+  float acc[2][18];
+  [[unroll]] for (uint qi = 0u; qi < 2u; ++qi) {
+    nPos[qi] = (qi < queries) ? (p.pos0 + t0 + qi + 1u) : 0u;
+    m[qi] = -1e30;
+    l[qi] = 0.0;
+    [[unroll]] for (uint d = 0u; d < 18u; ++d) acc[qi][d] = 0.0;
+  }
+
+  uint maxN = p.pos0 + t0 + queries; // last query's causal position + 1
+  for (uint block = 0u; block < maxN; block += BN) {
+    uint cnt = min(BN, maxN - block);
+    uint pairs = cnt * 288u;
+    for (uint i = tid; i < pairs; i += 512u) {
+      uint row = i / 288u;
+      uint pair = i - row * 288u;
+      uint64_t rowAddr = p.kvCache + uint64_t(block + row) * ABS * 2u;
+      uint w = U32(rowAddr + uint64_t(pair) * 4u).v[0];
+      vec2 hv = unpackHalf2x16(w);
+      uint col = pair * 2u;
+      sKV[row][col] = hv.x;
+      sKV[row][col + 1u] = hv.y;
+    }
+    barrier();
+
+    for (uint qi = 0u; qi < 2u; ++qi) {
+      if (qi >= queries) break;
+      float q[18];
+      F32 Q = F32(p.qAbs + (uint64_t(t0 + qi) * p.heads * ABS +
+                           uint64_t(h) * ABS + uint64_t(lane) * 18u) * 4u);
+      [[unroll]] for (uint d = 0u; d < 18u; ++d) q[d] = Q.v[d];
+
+      for (uint j = 0u; j < cnt; ++j) {
+        uint pos = block + j;
+        if (pos >= nPos[qi]) break;
+        float part = 0.0;
+        [[unroll]] for (uint d = 0u; d < 18u; ++d)
+          part = fma(q[d], sKV[j][lane * 18u + d], part);
+        float score = subgroupAdd(part) * p.scale;
+
+        float mNew = max(m[qi], score);
+        float alpha = (m[qi] <= -1e29) ? 0.0 : exp(m[qi] - mNew);
+        float w = (score <= -1e29) ? 0.0 : exp(score - mNew);
+        l[qi] = l[qi] * alpha + w;
+        [[unroll]] for (uint d = 0u; d < 18u; ++d) {
+          uint dim = lane * 18u + d;
+          float v = (dim < p.kvLora) ? sKV[j][dim] : 0.0;
+          acc[qi][d] = fma(w, v, acc[qi][d] * alpha);
+        }
+        m[qi] = mNew;
+      }
+    }
+    barrier();
+  }
+
+  [[unroll]] for (uint qi = 0u; qi < 2u; ++qi) {
+    if (qi >= queries) continue;
+    float invL = (l[qi] > 0.0) ? (1.0 / l[qi]) : 0.0;
+    uint64_t outBase = p.oLat + (uint64_t(t0 + qi) * p.heads * p.kvLora +
+                                 uint64_t(h) * p.kvLora) * 4u;
+    [[unroll]] for (uint d = 0u; d < 18u; ++d) {
+      uint dim = lane * 18u + d;
+      if (dim < p.kvLora)
+        F32(outBase).v[dim] = acc[qi][d] * invL;
+    }
+  }
+}

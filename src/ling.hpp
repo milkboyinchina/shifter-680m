@@ -19,6 +19,9 @@ struct LingKdaRecPush { uint64_t qkv, fIn, bIn, alog, dtb, stateIn, stateOut, ou
 struct LingMlaPrepPush { uint64_t q, kvRaw, kvNormW, kvCache; uint32_t heads, nopeDim, ropeDim, kvLora, kvRawStride, pos0; float eps, theta; };
 struct LingMlaProjPush { uint64_t inp, W, gate, out_; uint32_t heads, nopeDim, ropeDim, kvLora, vDim, gateStride; };
 struct LingMlaAttnPush { uint64_t qAbs, kvCache, oLat; uint32_t heads, kvLora, ropeDim, pos0; float scale; };
+struct LingMlaDecPush { uint64_t qAbs, kvCache, part; uint32_t heads, kvLora, ropeDim, pos0, splits; float scale; };
+struct LingMlaMergePush { uint64_t part, oLat; uint32_t heads, kvLora, splits; };
+struct LingMlaPfPush { uint64_t qAbs, kvCache, oLat; uint32_t heads, kvLora, ropeDim, pos0, T; float scale; };
 struct LingBf16GemmPush { uint64_t w, x, y; uint32_t K, rows, T; };
 struct LingExl3QuantPush { uint64_t x, suh, sel, tok, out; uint32_t K, xStride, outStride, pad; };
 struct LingExl3GemvPush { uint64_t trellis, a_rec, svh, out, sel; uint32_t K, N, expertStrideBytes, aStrideB, outStride, outColOff; };
@@ -191,6 +194,7 @@ void Model::ling_init(const std::filesystem::path &spv) {
   // both unset leaves the normal Ling path without timestamps or readbacks.
   lingProf_.hist = ling_env_enabled("ENGINE_LING_PROFILE_HIST");
   lingProf_.enabled = ling_env_enabled("ENGINE_LING_PROFILE") || lingProf_.hist;
+  lingMlaLegacy_ = ling_env_enabled("ENGINE_LING_MLA_LEGACY");
   const auto &c = ck_.config();
   const bool hasCoop = gpu_.info().cooperativeMatrix;
   auto mk = [&](const char *name, uint32_t push, std::vector<uint32_t> spec = {}) {
@@ -248,6 +252,9 @@ void Model::ling_init(const std::filesystem::path &spv) {
   pipe_["ling_mla_abs_q"] = mk("ling_mla_proj_rdna2", sizeof(LingMlaProjPush), {0u});
   pipe_["ling_mla_proj_v"] = mk("ling_mla_proj_rdna2", sizeof(LingMlaProjPush), {1u});
   pipe_["ling_mla_attn"] = mk("ling_mla_attn_rdna2", sizeof(LingMlaAttnPush));
+  pipe_["ling_mla_attn_dec"] = mk("ling_mla_attn_dec_rdna2", sizeof(LingMlaDecPush));
+  pipe_["ling_mla_merge"] = mk("ling_mla_merge_rdna2", sizeof(LingMlaMergePush));
+  pipe_["ling_mla_attn_pf"] = mk("ling_mla_attn_pf_rdna2", sizeof(LingMlaPfPush));
 
   ling_upload_weights();
 
@@ -290,6 +297,10 @@ void Model::ling_init(const std::filesystem::path &spv) {
   reg("kva", uint64_t(Tmax) * 640u * 4u); // padded to 640
   reg("qabs", uint64_t(Tmax) * c.heads * (c.kvLoraRank + c.qkRopeHeadDim) * 4u);
   reg("olat", uint64_t(Tmax) * c.heads * c.kvLoraRank * 4u);
+  // Decode split-K partials: [64, heads, kvLora + 2] FP32 (~2 MiB at 16 heads).
+  // Keep the legacy A/B path on its original scratch layout.
+  if (!lingMlaLegacy_)
+    reg("mla_part", uint64_t(64u) * c.heads * (c.kvLoraRank + 2u) * 4u);
   reg("mgate", uint64_t(Tmax) * c.heads * 4u);
   reg("tmp", uint64_t(Tmax) * H * 4u);
   reg("dense_gu", uint64_t(Tmax) * 2u * c.denseFf * 4u);
@@ -647,8 +658,27 @@ void Model::ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, u
     ling_stamp("mla.abs_q");
 
     const float smScale = 1.0f / std::sqrt(float(c.qkNopeHeadDim + c.qkRopeHeadDim));
-    LingMlaAttnPush ap{R("qabs"), kvSlice, R("olat"), c.heads, c.kvLoraRank, c.qkRopeHeadDim, pos0, smScale};
-    gpu_.dispatch(pipe_.at("ling_mla_attn"), ap, c.heads, T);
+    const bool useLegacyMla = lingMlaLegacy_ || c.heads != 16u ||
+                              c.kvLoraRank != 512u || c.qkRopeHeadDim != 64u;
+    if (useLegacyMla) {
+      LingMlaAttnPush ap{R("qabs"), kvSlice, R("olat"), c.heads, c.kvLoraRank,
+                         c.qkRopeHeadDim, pos0, smScale};
+      gpu_.dispatch(pipe_.at("ling_mla_attn"), ap, c.heads, T);
+    } else if (T == 1u) {
+      const uint32_t nPos = pos0 + 1u;
+      const uint32_t splits = (nPos <= 128u) ? 1u :
+          std::min<uint32_t>(64u, std::max<uint32_t>(16u, (nPos + 127u) / 128u));
+      LingMlaDecPush dp{R("qabs"), kvSlice, R("mla_part"), c.heads, c.kvLoraRank,
+                        c.qkRopeHeadDim, pos0, splits, smScale};
+      gpu_.dispatch(pipe_.at("ling_mla_attn_dec"), dp, splits, 1u, 1u);
+      gpu_.barrier();
+      LingMlaMergePush mp{R("mla_part"), R("olat"), c.heads, c.kvLoraRank, splits};
+      gpu_.dispatch(pipe_.at("ling_mla_merge"), mp, c.heads, 1u, 1u);
+    } else {
+      LingMlaPfPush pfPush{R("qabs"), kvSlice, R("olat"), c.heads, c.kvLoraRank,
+                            c.qkRopeHeadDim, pos0, T, smScale};
+      gpu_.dispatch(pipe_.at("ling_mla_attn_pf"), pfPush, (T + 1u) / 2u, 1u, 1u);
+    }
     gpu_.barrier();
     ling_stamp("mla.attn");
 

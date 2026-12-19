@@ -99,12 +99,15 @@ def run_memory_audit():
     # Prefill scratch (chunk = 512)
     Tmax = 512
     M = Tmax * 8
+    mla_part_bytes = 64 * heads * (kv_lora + 2) * 4
     scratch_bytes = (
         Tmax * (2 * H * 4 + 5120 + 2 * 6144 * 4 + 2 * 2048 * 4 + 16 * 4 + 2048 * 4
                 + 2 * 256 * 4 + 3072 * 4 + 640 * 4 + 16 * 576 * 4 + 16 * 512 * 4 + 16 * 4
                 + H * 4 + 2 * dense_ff * 4 + E * 4 + 8 * 4 + 9 * 4 + 2 * shared_ff * 4 + H * 4)
         + M * (4608 + 2 * moe_ff * 4 + H * 4 + 12)
+        + mla_part_bytes
     )
+    assert mla_part_bytes == 2105344
 
     print("=== K16 MEMORY & STATE AUDIT (inclusionAI/Ling-3.0-tiny, bailing_hybrid) ===")
     mib = 1024 * 1024
@@ -118,6 +121,7 @@ def run_memory_audit():
     print(f"lm_head EXL3 (4-bit / 5-bit mul1):  {head_exl3_4b / mib:8.2f} MiB / {head_exl3_5b / mib:.2f} MiB")
     print(f"Host mmap embeddings (BF16 / 6bpw): {embed_bf16 / mib:8.2f} MiB / {embed_exl3_6b / mib:.2f} MiB")
     print(f"KDA recurrent + conv state:         {(kda_state_bytes + conv_state_bytes) / mib:8.2f} MiB (18.00 + 1.27 MiB)")
+    print(f"MLA split-K partial:                {mla_part_bytes / mib:8.2f} MiB")
     print(f"Prefill scratch (chunk=512):        {scratch_bytes / mib:8.2f} MiB")
     print("")
     base_4b = dense_gpu_bytes + routed_exl3_4b + head_exl3_5b + kda_state_bytes + conv_state_bytes + scratch_bytes
@@ -331,6 +335,181 @@ def test_mla_absorbed_vs_naive():
     diff = float(np.max(np.abs(out_naive - out_abs)))
     assert diff < 1e-5, f"MLA absorbed vs naive mismatch: {diff}"
     print(f"PASS [mla_golden]: matrix-absorbed vs naive expanded max_diff={diff:.2e}")
+
+
+def _mla_naive(q, kv, pos0, scale, kv_lora):
+    """Reference matrix-absorbed attention; q=[T,H,A], kv=[N,A]."""
+    T, H, A = q.shape
+    out = np.zeros((T, H, kv_lora), dtype=np.float64)
+    for t in range(T):
+        npos = pos0 + t + 1
+        for h in range(H):
+            scores = (q[t, h] @ kv[:npos].T) * scale
+            scores -= np.max(scores)
+            w = np.exp(scores)
+            w /= np.sum(w)
+            out[t, h] = w @ kv[:npos, :kv_lora]
+    return out
+
+
+def _mla_online_update(m, l, acc, score, row, kv_lora):
+    m_new = max(m, score)
+    alpha = 0.0 if m <= -1e29 else float(np.exp(m - m_new))
+    w = 0.0 if score <= -1e29 else float(np.exp(score - m_new))
+    l = l * alpha + w
+    acc = acc * alpha + w * row[:kv_lora]
+    return m_new, l, acc
+
+
+def _mla_split_part(q_row, rows, scale, kv_lora):
+    m = -1e30
+    l = 0.0
+    acc = np.zeros(kv_lora, dtype=np.float64)
+    for row in rows:
+        score = float(q_row @ row) * scale
+        m, l, acc = _mla_online_update(m, l, acc, score, row, kv_lora)
+    return m, l, acc
+
+
+def _mla_merge_parts(parts, kv_lora):
+    valid = [p for p in parts if p[0] > -1e29]
+    if not valid:
+        return np.zeros(kv_lora, dtype=np.float64)
+    mmax = max(p[0] for p in valid)
+    denom = sum(p[1] * np.exp(p[0] - mmax) for p in valid)
+    if denom <= 0.0:
+        return np.zeros(kv_lora, dtype=np.float64)
+    out = np.zeros(kv_lora, dtype=np.float64)
+    for m, l, acc in valid:
+        out += (np.exp(m - mmax) / denom) * acc
+    return out
+
+
+def _mla_query_blocked(q, kv, pos0, T, scale, kv_lora, bm=2, bn=16):
+    """Mirror the shared-KV prefill shader, including per-query causal tails."""
+    out = np.zeros((T, q.shape[1], kv_lora), dtype=np.float64)
+    for t0 in range(0, T, bm):
+        queries = min(bm, T - t0)
+        heads = q.shape[1]
+        npos = [pos0 + t0 + qi + 1 for qi in range(queries)]
+        max_n = pos0 + t0 + queries
+        m = np.full((queries, heads), -1e30, dtype=np.float64)
+        l = np.zeros((queries, heads), dtype=np.float64)
+        acc = np.zeros((queries, heads, kv_lora), dtype=np.float64)
+        for block in range(0, max_n, bn):
+            cnt = min(bn, max_n - block)
+            for qi in range(queries):
+                for h in range(heads):
+                    for j in range(cnt):
+                        pos = block + j
+                        if pos >= npos[qi]:
+                            break
+                        row = kv[pos]
+                        score = float(q[t0 + qi, h] @ row) * scale
+                        m[qi, h], l[qi, h], acc[qi, h] = _mla_online_update(
+                            m[qi, h], l[qi, h], acc[qi, h], score, row, kv_lora)
+        for qi in range(queries):
+            for h in range(heads):
+                if l[qi, h] > 0.0:
+                    out[t0 + qi, h] = acc[qi, h] / l[qi, h]
+    return out
+
+
+def test_mla_p1_shared_and_causal():
+    """Golden shared-KV block and query-block causal tests."""
+    rng = np.random.default_rng(20261219)
+    heads, kv_lora, rope = 4, 16, 2
+    abs_dim = kv_lora + rope
+    scale = 1.0 / math.sqrt(abs_dim)
+    checked = 0
+    for T in (1, 2, 3, 15, 16, 17):
+        for pos0 in (0, 1, 15, 16, 33, 128):
+            q = rng.standard_normal((T, heads, abs_dim)).astype(np.float64) * 0.4
+            kv = rng.standard_normal((pos0 + T + 1, abs_dim)).astype(np.float64) * 0.4
+            ref = _mla_naive(q, kv, pos0, scale, kv_lora)
+            got = _mla_query_blocked(q, kv, pos0, T, scale, kv_lora)
+            diff = float(np.max(np.abs(ref - got)))
+            assert diff < 1e-10, f"causal/block mismatch T={T} pos0={pos0}: {diff}"
+            checked += 1
+    print(f"PASS [mla_p1_shared_causal]: {checked} cases, BN=16/BM=2, max_diff<1e-10")
+
+
+def test_mla_p1_splitk_merge():
+    """Golden split-K merge over boundary lengths and empty tail splits."""
+    rng = np.random.default_rng(20261220)
+    heads, kv_lora, rope = 4, 16, 2
+    abs_dim = kv_lora + rope
+    scale = 1.0 / math.sqrt(abs_dim)
+    checked = 0
+    for npos in (1, 15, 16, 17, 33, 129, 513):
+        q = rng.standard_normal((heads, abs_dim)).astype(np.float64) * 0.4
+        kv = rng.standard_normal((npos, abs_dim)).astype(np.float64) * 0.4
+        ref = _mla_naive(q[None, :, :], kv, npos - 1, scale, kv_lora)[0]
+        for splits in (1, 4, 8, 16, 64):
+            chunk = (npos + splits - 1) // splits
+            parts_by_head = []
+            for h in range(heads):
+                parts = []
+                for split in range(splits):
+                    start = split * chunk
+                    end = min(npos, start + chunk)
+                    parts.append(_mla_split_part(q[h], kv[start:end], scale, kv_lora))
+                parts_by_head.append(parts)
+            got = np.stack([_mla_merge_parts(parts, kv_lora) for parts in parts_by_head])
+            diff = float(np.max(np.abs(ref - got)))
+            assert diff < 1e-10, f"split-K mismatch npos={npos} S={splits}: {diff}"
+            checked += 1
+    # Extreme score magnitudes exercise stable max/exp rescaling and empty tails.
+    npos, splits = 513, 64
+    q = rng.standard_normal((heads, abs_dim)).astype(np.float64) * 30.0
+    kv = rng.standard_normal((npos, abs_dim)).astype(np.float64) * 30.0
+    ref = _mla_naive(q[None, :, :], kv, npos - 1, scale, kv_lora)[0]
+    chunk = (npos + splits - 1) // splits
+    got = np.stack([
+        _mla_merge_parts([
+            _mla_split_part(q[h], kv[min(npos, s * chunk):min(npos, (s + 1) * chunk)],
+                            scale, kv_lora)
+            for s in range(splits)
+        ], kv_lora)
+        for h in range(heads)
+    ])
+    assert np.isfinite(got).all(), "non-finite split-K extreme-score result"
+    diff = float(np.max(np.abs(ref - got)))
+    assert diff < 1e-8, f"extreme-score split-K mismatch: {diff}"
+    print(f"PASS [mla_p1_splitk_merge]: {checked} boundary cases + extreme scores, "
+          f"max_diff<1e-8, empty-tail m=-1e30 handled")
+
+
+def test_mla_p1_shader_contract(repo_root):
+    """Static contract for additive shaders, LDS limits, and legacy fallback."""
+    shader_dir = os.path.join(repo_root, "src", "shaders")
+    names = ("ling_mla_attn_dec_rdna2.comp", "ling_mla_merge_rdna2.comp",
+             "ling_mla_attn_pf_rdna2.comp")
+    for name in names:
+        with open(os.path.join(shader_dir, name), "r", encoding="utf-8") as f:
+            src = f.read()
+        assert "GL_KHR_cooperative_matrix" not in src
+        assert "subgroupAdd" in src or name.endswith("merge_rdna2.comp")
+    with open(os.path.join(shader_dir, "ling_mla_attn_dec_rdna2.comp"), "r", encoding="utf-8") as f:
+        dec = f.read()
+    with open(os.path.join(shader_dir, "ling_mla_attn_pf_rdna2.comp"), "r", encoding="utf-8") as f:
+        pf = f.read()
+    assert "const uint BN = 16u;" in dec and "const uint STRIDE = 580u;" in dec
+    assert "sKV[BN][STRIDE]" in dec
+    assert "const uint BM = 2u;" in pf and "const uint BN = 16u;" in pf
+    assert "if (pos >= nPos[qi]) break;" in pf
+    assert "ENGINE_LING_MLA_LEGACY" not in dec
+    with open(os.path.join(repo_root, "src", "ling.hpp"), "r", encoding="utf-8") as f:
+        ling = f.read()
+    assert 'ling_env_enabled("ENGINE_LING_MLA_LEGACY")' in ling
+    assert 'pipe_["ling_mla_attn_dec"]' in ling
+    assert 'pipe_["ling_mla_merge"]' in ling
+    assert 'pipe_["ling_mla_attn_pf"]' in ling
+    assert 'reg("mla_part", uint64_t(64u) * c.heads * (c.kvLoraRank + 2u) * 4u);' in ling
+    assert "if (!lingMlaLegacy_)" in ling
+    assert "(nPos + 127u) / 128u" in ling
+    print("PASS [mla_p1_shader_contract]: additive shaders, BN=16/STRIDE=580/BM=2, "
+          "adaptive split-K, legacy-only scratch, and zero cooperative-matrix hits")
 
 
 def test_group_topk_golden():
@@ -605,6 +784,9 @@ def main():
     test_ling_profile_contract(repo_root)
     test_kda_golden()
     test_mla_absorbed_vs_naive()
+    test_mla_p1_shared_and_causal()
+    test_mla_p1_splitk_merge()
+    test_mla_p1_shader_contract(repo_root)
     test_group_topk_golden()
     run_cpp_loader_tests(repo_root)
     test_serve_py_detection(repo_root)
