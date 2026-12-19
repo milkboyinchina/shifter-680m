@@ -252,7 +252,8 @@ private:
                       uint64_t outAddr, bool swiglu = false);
   void ling_linear_bf16(const std::string &wname, uint64_t inAddr, uint32_t T,
                         uint64_t outAddr);
-  void ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, uint32_t mlaIdx);
+  void ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, uint32_t mlaIdx,
+                  bool captureKda = false);
   void ling_head(uint64_t xLastAddr);
   void ling_head_batch(uint64_t xAddr, uint32_t T, uint64_t outLogitsAddr);
   void ling_lm_head_batch(uint64_t xNormAddr, uint32_t T, uint64_t outLogitsAddr);
@@ -293,6 +294,7 @@ private:
   vk::Buffer scratch_, state_, kv_, io_, batch_;
   vk::Buffer mtpShortlist_, mtpHeadCore_, mtpHeadScale_, mtpArgmaxBuf_;
   vk::Buffer specState_, specGdnQkv_, specGdnAb_, specHiddens_, specTaps_;
+  vk::Buffer specKdaIn_;
   uint32_t lastVerifyT_ = 0;
   std::vector<uint32_t> mtpVocabIds_;
   std::unique_ptr<DsparkEngine> dspark_;

@@ -222,7 +222,13 @@ void Model::ling_init(const std::filesystem::path &spv) {
   const uint32_t C = 3u * c.heads * c.headDim; // 6144
   const uint64_t kdaLayerBytes = uint64_t(c.heads) * 128u * 128u * 4u + 3ull * C * 4u;
   state_ = gpu_.alloc(uint64_t(kdaLayers) * kdaLayerBytes, "ling kda state");
-  if (hasDraft) specState_ = gpu_.alloc(state_.size, "ling spec kda backup");
+  if (hasDraft) {
+    specState_ = gpu_.alloc(state_.size, "ling spec kda backup");
+    const uint32_t D = c.heads * c.headDim;
+    const uint64_t kdaInLayerBytes = uint64_t(16u) * C * 4u + uint64_t(16u) * D * 4u +
+                                     uint64_t(16u) * c.heads * 4u;
+    specKdaIn_ = gpu_.alloc(uint64_t(kdaLayers) * kdaInLayerBytes, "ling spec kda inputs");
+  }
 
   // Compressed MLA KV cache: 6 layers * capacity * (512 + 64) * 2 B = 1,152 B/token/layer
   kvElemBytes_ = (c.kvLoraRank + c.qkRopeHeadDim) * 2u; // 1152
@@ -326,7 +332,8 @@ void Model::ling_linear_bf16(const std::string &wname, uint64_t inAddr, uint32_t
   gpu_.barrier();
 }
 
-void Model::ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, uint32_t mlaIdx) {
+void Model::ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, uint32_t mlaIdx,
+                       bool captureKda) {
   const auto &c = ck_.config();
   const uint32_t H = c.hidden;
   const std::string p = "text.layers." + std::to_string(L) + ".";
@@ -348,6 +355,21 @@ void Model::ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, u
     ling_linear_i8(p + "kda.f", R("xn"), T, R("kda_f"));
     ling_linear_i8(p + "kda.g", R("xn"), T, R("kda_g"));
     ling_linear_bf16(p + "kda.b", R("xn"), T, R("kda_b"));
+
+    // Verify path: stash KDA inputs for fast KDA-only commit (qkv, f, b; fixed 16-token stride).
+    if (captureKda) {
+      const uint32_t D = c.heads * c.headDim;
+      const uint64_t qkvStride = uint64_t(16u) * C * 4u;
+      const uint64_t fStride = uint64_t(16u) * D * 4u;
+      const uint64_t bStride = uint64_t(16u) * c.heads * 4u;
+      const uint64_t layerInBytes = qkvStride + fStride + bStride;
+      uint64_t base = uint64_t(kdaIdx) * layerInBytes;
+      gpu_.copy(scratch_, off_.at("qkv"), specKdaIn_, base, uint64_t(T) * C * 4u);
+      gpu_.copy(scratch_, off_.at("kda_f"), specKdaIn_, base + qkvStride, uint64_t(T) * D * 4u);
+      gpu_.copy(scratch_, off_.at("kda_b"), specKdaIn_, base + qkvStride + fStride,
+                uint64_t(T) * c.heads * 4u);
+      gpu_.barrier();
+    }
 
     if (T == 1u) {
       ConvPush cp{R("qkv"), addr(p + "kda.conv"), ringAddr, R("conv"), C, c.heads, c.headDim, c.eps};
@@ -659,7 +681,7 @@ void Model::ling_verify_forward(const std::vector<uint32_t> &tokens,
   stamps_.clear();
   timing_.clear();
   gpu_.begin();
-  // Pre-verify KDA compatibility backup (restored + serial replay in verify_commit).
+  // Pre-verify KDA compatibility backup (restored + fast KDA-only replay in verify_commit).
   gpu_.copy(state_, 0, specState_, 0, state_.size);
   gpu_.barrier();
   gpu_.copy(io_, ioEmbedOff_, scratch_, off_["x"], uint64_t(T) * H * 4u);
@@ -667,7 +689,7 @@ void Model::ling_verify_forward(const std::vector<uint32_t> &tokens,
 
   uint32_t kdaIdx = 0, mlaIdx = 0;
   for (uint32_t L = 0; L < c.layers; ++L) {
-    ling_layer(L, T, pos_, kdaIdx, mlaIdx);
+    ling_layer(L, T, pos_, kdaIdx, mlaIdx, /*captureKda=*/true);
     if (c.fullAttention[L]) mlaIdx++; else kdaIdx++;
     // Flush per MLA layer to stay below the 2 s AMDGPU TDR watchdog (same as prefill).
     if (c.fullAttention[L] && L + 1u < c.layers) {
@@ -699,34 +721,55 @@ void Model::ling_verify_commit(const std::vector<uint32_t> &tokens, uint32_t kee
   if (keep == 0 || keep > T || T != lastVerifyT_)
     throw sq::Error("ling_verify_commit: bad keep count");
   const auto &c = ck_.config();
-  const uint32_t H = c.hidden;
+  const uint32_t C = 3u * c.heads * c.headDim;
+  const uint32_t D = c.heads * c.headDim;
+  const uint64_t kdaLayerBytes = uint64_t(c.heads) * 128u * 128u * 4u + 3ull * C * 4u;
+  const uint64_t qkvStride = uint64_t(16u) * C * 4u;
+  const uint64_t fStride = uint64_t(16u) * D * 4u;
+  const uint64_t bStride = uint64_t(16u) * c.heads * 4u;
+  const uint64_t layerInBytes = qkvStride + fStride + bStride;
+  const uint64_t convAddr = scratch_.address + off_.at("conv");
 
-  // Restore the pre-verify KDA state, then replay the kept prefix serially (T=1)
-  // through the canonical decode path so persistent KDA/conv/MLA/draft-context
-  // state is bit-identical to serial ling_step (zero drift on any keep).
+  // Fast KDA-only commit: restore pre-verify KDA/conv-ring state and replay only
+  // gdn_conv(_b) + ling_kda_rec (out_ = 0) for `keep` tokens from the inputs saved
+  // during ling_verify_forward. Zero MoE/MLA/dense projections/lm_head.
+  // MLA KV for positions pos_..pos_+T-1 was already written during verify_forward
+  // (advancing pos_ by keep keeps the accepted prefix; rejected tail rows are
+  // overwritten by the next step). Draft context KV is committed from the already
+  // captured target feature taps (dftap) for the accepted `keep` rows.
   gpu_.begin();
   gpu_.copy(specState_, 0, state_, 0, state_.size);
-  gpu_.submit_wait();
-  float *emb = reinterpret_cast<float *>(static_cast<uint8_t *>(io_.map) + ioEmbedOff_);
-  const uint32_t basePos = pos_;
-  for (uint32_t k = 0; k < keep; ++k) {
-    embed_token(tokens[k], emb);
-    gpu_.begin();
-    gpu_.copy(io_, ioEmbedOff_, scratch_, off_["x"], uint64_t(H) * 4u);
-    gpu_.barrier();
-    uint32_t kdaIdx = 0, mlaIdx = 0;
-    for (uint32_t L = 0; L < c.layers; ++L) {
-      ling_layer(L, 1u, basePos + k, kdaIdx, mlaIdx);
-      if (c.fullAttention[L]) mlaIdx++; else kdaIdx++;
-      if (c.fullAttention[L] && L + 1u < c.layers) {
-        gpu_.submit_wait();
-        gpu_.begin();
-      }
+  gpu_.barrier();
+  uint32_t kdaIdx = 0;
+  for (uint32_t L = 0; L < c.layers; ++L) {
+    if (c.fullAttention[L]) continue;
+    const std::string p = "text.layers." + std::to_string(L) + ".";
+    const uint64_t base = uint64_t(kdaIdx) * layerInBytes;
+    const uint64_t inQkv = specKdaIn_.address + base;
+    const uint64_t inF = inQkv + qkvStride;
+    const uint64_t inB = inF + fStride;
+    const uint64_t sAddr = state_.address + uint64_t(kdaIdx) * kdaLayerBytes;
+    const uint64_t ringAddr = sAddr + uint64_t(c.heads) * 128u * 128u * 4u;
+
+    if (keep == 1u) {
+      ConvPush cp{inQkv, addr(p + "kda.conv"), ringAddr, convAddr, C, c.heads, c.headDim, c.eps};
+      gpu_.dispatch(pipe_.at("gdn_conv"), cp, 3u * c.heads);
+    } else {
+      ConvBPush cp{inQkv, addr(p + "kda.conv"), ringAddr, convAddr, ringAddr,
+                   C, c.heads, c.headDim, keep, C, c.eps};
+      gpu_.dispatch(pipe_.at("gdn_conv_b"), cp, 3u * c.heads);
     }
-    ling_store_draft_context(1u, basePos + k);
-    gpu_.submit_wait();
+    gpu_.barrier();
+    LingKdaRecPush rp{convAddr, inF, inB, addr(p + "kda.a_log"), addr(p + "kda.dt_bias"),
+                      sAddr, sAddr, 0ull, 0ull, 0ull,
+                      c.heads, keep, C, D, c.heads, D, c.eps, c.kdaLowerBound};
+    gpu_.dispatch(pipe_.at("ling_kda_rec"), rp, c.heads);
+    gpu_.barrier();
+    ++kdaIdx;
   }
-  pos_ = basePos + keep;
+  ling_store_draft_context(keep, pos_);
+  gpu_.submit_wait();
+  pos_ += keep;
   lastLogits_ = finalLogits;
 }
 

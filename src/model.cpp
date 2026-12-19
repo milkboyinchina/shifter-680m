@@ -283,6 +283,7 @@ Model::~Model() {
   gpu_.free(mtpHeadScale_);
   gpu_.free(mtpArgmaxBuf_);
   gpu_.free(specState_);
+  gpu_.free(specKdaIn_);
   gpu_.free(specGdnQkv_);
   gpu_.free(specGdnAb_);
   gpu_.free(specHiddens_);
