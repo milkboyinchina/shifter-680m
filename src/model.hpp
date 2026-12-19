@@ -245,6 +245,11 @@ private:
   void ling_upload_weights();
   void ling_linear_i8(const std::string &wname, uint64_t inAddr, uint32_t T,
                       uint64_t outAddr, bool swiglu = false);
+  void ling_linear_exl3(const std::string &wname, uint64_t inAddr, uint32_t T,
+                        uint64_t outAddr, uint32_t outStride, uint32_t outColOff = 0,
+                        bool swiglu = false);
+  void ling_dense(const std::string &wname, uint64_t inAddr, uint32_t T, uint64_t outAddr,
+                  uint32_t outStride = 0, uint32_t outColOff = 0, bool swiglu = false);
   void ling_linear_bf16(const std::string &wname, uint64_t inAddr, uint32_t T,
                         uint64_t outAddr);
   void ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, uint32_t mlaIdx);
@@ -302,6 +307,7 @@ private:
   bool isLing_ = false;
   bool lingMlaLegacy_ = false;
   uint32_t lingPosSchedule_ = 0; // 0=strict (default chart), 1=mid (keep chunk < 4K), 2=flat
+  vk::Buffer denseCnt_; // host-visible [T, 0] for dense exl3_gemm_rdna2 (tiles == 0)
   uint32_t inkSlots_ = 0;
   uint32_t qsaLayers_ = 0;
   uint64_t pleRingOff_ = 0;

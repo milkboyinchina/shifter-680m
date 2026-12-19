@@ -111,6 +111,7 @@ public:
   void decode_exl3_head_shortlist(const std::vector<uint32_t> &ids, std::vector<uint8_t> &outSq4,
                                   std::vector<uint16_t> &outScaleBf16) const;
   const Weight &weight(const std::string &name) const;
+  bool has_weight(const std::string &name) const { return weights_.count(name) != 0; }
   // Logical parameter ("text/layers/0/gdn/query") -> slices.
   std::vector<Slice> slices(const std::string &param) const;
   // Name of the tensor behind a whole-tensor parameter (norms, vectors).

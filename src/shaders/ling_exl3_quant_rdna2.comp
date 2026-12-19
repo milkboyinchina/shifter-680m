@@ -1,0 +1,115 @@
+#version 460
+// Dense EXL3 activation quantizer for K > 2048 (wave-looping H128 blocks).
+//
+// exl3_quant.comp maps one H128 block per wave (WG_THREADS = (K/128)*32), which
+// exceeds the 1024-thread workgroup limit at K = 4608 (36 blocks -> 1152).
+// This additive variant uses a fixed 256 threads (8 Wave32s); each wave loops
+// over blocks sg, sg+8, ... in two passes (amax, then quantize) so the exact
+// single-scale-per-row math of exl3_quant.comp is preserved.
+//
+// Record layout (same as exl3_quant.comp, stride p.outStride):
+//   word 0: float q1   word 1: float q2   word 2: float sumTot   word 3: 0
+//   bytes [16 .. 16+K): int8 a1[K]
+//   bytes [16+K .. 16+2K): int8 a2[K] (when RESIDUAL == 1)
+//
+// Specialization constants:
+//   SWIGLU:   1 = input is [gate(K), up(K)], computes silu(gate)*up first
+//   RESIDUAL: 1 = emit residual INT8 a2[K]
+#extension GL_EXT_control_flow_attributes : require
+#include "exl3_common.glsl"
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint SWIGLU = 0;
+layout(constant_id = 1) const uint RESIDUAL = 1;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t x, suh, sel, tok, out_;
+  uint K, xStride, outStride, pad_;
+} p;
+
+const uint WAVES = 8u;
+shared float shMax[WAVES];
+shared float shSum[WAVES];
+
+vec4 load_block(uint64_t xBase, uint block, uint lane) {
+  uint v4 = block * 32u + lane; // 128 floats = 32 vec4
+  if (SWIGLU != 0u) {
+    vec4 g = F4(xBase).v[v4];
+    vec4 u = F4(xBase + uint64_t(p.K) * 4u).v[v4];
+    return vec4(silu(g.x) * u.x, silu(g.y) * u.y, silu(g.z) * u.z, silu(g.w) * u.w);
+  }
+  return F4(xBase).v[v4];
+}
+
+void main() {
+  uint slot = gl_WorkGroupID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+
+  // Dense dispatch: no expert indirection, one activation row per workgroup.
+  uint xRow = (p.xStride != 0u) ? slot : 0u;
+  uint64_t xBase = p.x + uint64_t(xRow) * uint64_t(p.xStride) * 4u;
+  const uint blocks = p.K / 128u;
+
+  // Pass 1: global (whole-row) amax, exactly like exl3_quant.comp.
+  float lmax = 0.0;
+  for (uint b = sg; b < blocks; b += WAVES) {
+    vec4 v = load_block(xBase, b, lane);
+    if (p.suh != uint64_t(0)) {
+      uvec2 sp = V2U(p.suh + uint64_t(b) * 128u * 2u).v[lane];
+      v *= vec4(unpackHalf2x16(sp.x), unpackHalf2x16(sp.y));
+    }
+    had128_wave(v, lane);
+    lmax = max(lmax, max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w))));
+  }
+  lmax = subgroupMax(lmax);
+  if (subgroupElect()) shMax[sg] = lmax;
+  barrier();
+  float amax = 0.0;
+  for (uint i = 0u; i < WAVES; ++i) amax = max(amax, shMax[i]);
+  float q1 = max(amax, 1e-12) / 127.0;
+  float invQ1 = 1.0 / q1;
+  barrier();
+
+  // Pass 2: quantize and write the activation record.
+  uint64_t outBase = p.out_ + uint64_t(slot) * uint64_t(p.outStride);
+  float lsum = 0.0;
+  for (uint b = sg; b < blocks; b += WAVES) {
+    vec4 v = load_block(xBase, b, lane);
+    if (p.suh != uint64_t(0)) {
+      uvec2 sp = V2U(p.suh + uint64_t(b) * 128u * 2u).v[lane];
+      v *= vec4(unpackHalf2x16(sp.x), unpackHalf2x16(sp.y));
+    }
+    had128_wave(v, lane);
+
+    vec4 qf1 = clamp(round(v * invQ1), vec4(-127.0), vec4(127.0));
+    ivec4 qi1 = ivec4(qf1);
+    uint pack1 = (uint(qi1.x) & 0xFFu) | ((uint(qi1.y) & 0xFFu) << 8u)
+               | ((uint(qi1.z) & 0xFFu) << 16u) | ((uint(qi1.w) & 0xFFu) << 24u);
+    uint v4 = b * 32u + lane;
+    U32(outBase + EXL3_A1_OFF).v[v4] = pack1;
+    lsum += q1 * float(qi1.x + qi1.y + qi1.z + qi1.w);
+
+    if (RESIDUAL != 0u) {
+      float q2 = q1 / 254.0;
+      vec4 rem = v - qf1 * q1;
+      ivec4 qi2 = ivec4(clamp(round(rem / q2), vec4(-127.0), vec4(127.0)));
+      uint pack2 = (uint(qi2.x) & 0xFFu) | ((uint(qi2.y) & 0xFFu) << 8u)
+                 | ((uint(qi2.z) & 0xFFu) << 16u) | ((uint(qi2.w) & 0xFFu) << 24u);
+      U32(outBase + EXL3_A1_OFF + uint64_t(p.K)).v[v4] = pack2;
+      lsum += q2 * float(qi2.x + qi2.y + qi2.z + qi2.w);
+    }
+  }
+
+  lsum = subgroupAdd(lsum);
+  if (subgroupElect()) shSum[sg] = lsum;
+  barrier();
+  if (sg == 0u && lane == 0u) {
+    float tot = 0.0;
+    for (uint i = 0u; i < WAVES; ++i) tot += shSum[i];
+    F32(outBase).v[0] = q1;
+    F32(outBase).v[1] = (RESIDUAL != 0u) ? q1 / 254.0 : 0.0;
+    F32(outBase).v[2] = tot;
+    U32(outBase).v[3] = 0u;
+  }
+}

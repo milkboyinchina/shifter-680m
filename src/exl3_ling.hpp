@@ -173,6 +173,54 @@ void Checkpoint::load_exl3_ling_dir(const std::filesystem::path &dir) {
   };
 
   std::mutex mu;
+
+  // Dense EXL3 registration: keep always-active 4-bit projections in native
+  // mul1 form (zero-copy mmap -> GPU) instead of decode + INT8 re-quant.
+  // ENGINE_LING_DENSE_I8=1 forces the legacy INT8 path for same-binary A/B.
+  const bool denseI8 = [] {
+    const char *v = std::getenv("ENGINE_LING_DENSE_I8");
+    return v && std::strcmp(v, "1") == 0;
+  }();
+  const char *minNs = std::getenv("ENGINE_LING_DENSE_EXL3_MIN_N");
+  const uint32_t denseMinN = minNs ? uint32_t(std::strtoul(minNs, nullptr, 10)) : 0u;
+  std::atomic<uint32_t> nativeDense{0}, fallbackI8{0};
+  auto exl3_ok = [&](const std::string &prefix, uint32_t expectedN = 0u) -> bool {
+    if (denseI8 || !st.has(prefix + ".trellis")) return false;
+    assert_mul1(prefix);
+    const auto &tr = st.at(prefix + ".trellis");
+    if (tr.shape.size() != 3 || (tr.shape[2] % 16u) != 0u) return false;
+    const uint32_t N = uint32_t(tr.shape[1]) * 16u;
+    const uint32_t K = uint32_t(tr.shape[0]) * 16u;
+    const uint32_t bits = uint32_t(tr.shape[2] / 16u);
+    if (bits != 3u && bits != 4u) return false;
+    if ((N % 128u) != 0u || (K % 128u) != 0u) return false;
+    if (expectedN != 0u && N != expectedN) return false;
+    if (N < denseMinN) return false;
+    return st.has(prefix + ".suh") && st.has(prefix + ".svh");
+  };
+  auto reg_exl3 = [&](const std::string &name, const std::string &prefix) {
+    const auto &tr = st.at(prefix + ".trellis");
+    const auto &su = st.at(prefix + ".suh");
+    const auto &sv = st.at(prefix + ".svh");
+    const uint32_t N = uint32_t(tr.shape[1]) * 16u;
+    const uint32_t K = uint32_t(tr.shape[0]) * 16u;
+    std::lock_guard<std::mutex> lk(mu);
+    direct_[name + ".trellis"] = {tr.data, tr.size};
+    direct_[name + ".suh"] = {su.data, su.size};
+    direct_[name + ".svh"] = {sv.data, sv.size};
+    Weight w;
+    w.name = name;
+    w.codec = Codec::EXL3;
+    w.n = N;
+    w.k = K;
+    w.exl3Bits = uint32_t(tr.shape[2] / 16u);
+    w.core = name + ".trellis";
+    w.suh = name + ".suh";
+    w.svh = name + ".svh";
+    weights_[name] = std::move(w);
+    nativeDense.fetch_add(1);
+  };
+
   auto store_owned = [&](const std::string &name, std::vector<uint8_t> &&buf) {
     std::lock_guard<std::mutex> lk(mu);
     owned_.push_back(std::move(buf));
@@ -376,10 +424,15 @@ void Checkpoint::load_exl3_ling_dir(const std::filesystem::path &dir) {
             uint32_t n1 = 0, k1 = 0, n2 = 0, k2 = 0, n3 = 0, k3 = 0;
             const std::string qkvP = hfP + "attention.qkv_proj";
             if (st.has(qkvP + ".trellis") || st.has(qkvP + ".weight")) {
-              auto wqkv = read_matrix(qkvP, n1, k1);
-              if (n1 != C || k1 != H)
-                throw Error("EXL3 Ling fused attention.qkv_proj shape mismatch on " + qkvP);
-              reg_i8(shP + "kda.qkv", wqkv.data(), n1, k1);
+              if (exl3_ok(qkvP)) {
+                reg_exl3(shP + "kda.qkv", qkvP);
+              } else {
+                auto wqkv = read_matrix(qkvP, n1, k1);
+                if (n1 != C || k1 != H)
+                  throw Error("EXL3 Ling fused attention.qkv_proj shape mismatch on " + qkvP);
+                reg_i8(shP + "kda.qkv", wqkv.data(), n1, k1);
+                fallbackI8.fetch_add(1);
+              }
             } else {
               auto wq = read_matrix(hfP + "attention.q_proj", n1, k1);
               auto wk = read_matrix(hfP + "attention.k_proj", n2, k2);
@@ -390,16 +443,17 @@ void Checkpoint::load_exl3_ling_dir(const std::filesystem::path &dir) {
               qkv.insert(qkv.end(), wk.begin(), wk.end());
               qkv.insert(qkv.end(), wv.begin(), wv.end());
               reg_i8(shP + "kda.qkv", qkv.data(), n1 + n2 + n3, k1);
+              fallbackI8.fetch_add(1);
             }
 
-            auto wf = read_matrix(hfP + "attention.f_proj", n1, k1);
-            reg_i8(shP + "kda.f", wf.data(), n1, k1);
-            auto wg = read_matrix(hfP + "attention.g_proj", n1, k1);
-            reg_i8(shP + "kda.g", wg.data(), n1, k1);
+            if (exl3_ok(hfP + "attention.f_proj")) reg_exl3(shP + "kda.f", hfP + "attention.f_proj");
+            else { auto wf = read_matrix(hfP + "attention.f_proj", n1, k1); reg_i8(shP + "kda.f", wf.data(), n1, k1); fallbackI8.fetch_add(1); }
+            if (exl3_ok(hfP + "attention.g_proj")) reg_exl3(shP + "kda.g", hfP + "attention.g_proj");
+            else { auto wg = read_matrix(hfP + "attention.g_proj", n1, k1); reg_i8(shP + "kda.g", wg.data(), n1, k1); fallbackI8.fetch_add(1); }
             auto wb = read_matrix(hfP + "attention.b_proj", n1, k1);
             reg_bf16(shP + "kda.b", wb, n1, k1);
-            auto wo = read_matrix(hfP + "attention.o_proj", n1, k1);
-            reg_i8(shP + "kda.o", wo.data(), n1, k1);
+            if (exl3_ok(hfP + "attention.o_proj")) reg_exl3(shP + "kda.o", hfP + "attention.o_proj");
+            else { auto wo = read_matrix(hfP + "attention.o_proj", n1, k1); reg_i8(shP + "kda.o", wo.data(), n1, k1); fallbackI8.fetch_add(1); }
 
             // Fused attention.conv1d.weight [C, 1, 4] (ExLlamaV3 q|k|v order) OR separate q/k/v_conv1d -> [4, C] BF16
             std::vector<float> trC(4u * C);
@@ -436,18 +490,23 @@ void Checkpoint::load_exl3_ling_dir(const std::filesystem::path &dir) {
             reg_bf16(shP + "kda.o_norm", st.read_f32(hfP + "attention.o_norm.weight"), 1u, c.headDim);
           } else {
             uint32_t n1 = 0, k1 = 0;
-            auto wqa = read_matrix(hfP + "attention.q_a_proj", n1, k1);
-            reg_i8(shP + "mla.q_a", wqa.data(), n1, k1);
+            if (exl3_ok(hfP + "attention.q_a_proj")) reg_exl3(shP + "mla.q_a", hfP + "attention.q_a_proj");
+            else { auto wqa = read_matrix(hfP + "attention.q_a_proj", n1, k1); reg_i8(shP + "mla.q_a", wqa.data(), n1, k1); fallbackI8.fetch_add(1); }
             reg_bf16(shP + "mla.q_a_norm", st.read_f32(hfP + "attention.q_a_layernorm.weight"), 1u, c.qLoraRank);
 
-            auto wqb = read_matrix(hfP + "attention.q_b_proj", n1, k1);
-            reg_i8(shP + "mla.q_b", wqb.data(), n1, k1);
+            if (exl3_ok(hfP + "attention.q_b_proj")) reg_exl3(shP + "mla.q_b", hfP + "attention.q_b_proj");
+            else { auto wqb = read_matrix(hfP + "attention.q_b_proj", n1, k1); reg_i8(shP + "mla.q_b", wqb.data(), n1, k1); fallbackI8.fetch_add(1); }
 
             // Pad kv_a_proj_with_mqa (576 x H) to 640 x H (multiple of 128) for INT8 GEMM/GEMV
-            auto wkva = read_matrix(hfP + "attention.kv_a_proj_with_mqa", n1, k1);
-            uint32_t padN = ((n1 + 127u) / 128u) * 128u;
-            wkva.resize(size_t(padN) * k1, 0.0f);
-            reg_i8(shP + "mla.kv_a", wkva.data(), padN, k1);
+            if (exl3_ok(hfP + "attention.kv_a_proj_with_mqa", 640u)) {
+              reg_exl3(shP + "mla.kv_a", hfP + "attention.kv_a_proj_with_mqa");
+            } else {
+              auto wkva = read_matrix(hfP + "attention.kv_a_proj_with_mqa", n1, k1);
+              uint32_t padN = ((n1 + 127u) / 128u) * 128u;
+              wkva.resize(size_t(padN) * k1, 0.0f);
+              reg_i8(shP + "mla.kv_a", wkva.data(), padN, k1);
+              fallbackI8.fetch_add(1);
+            }
             reg_bf16(shP + "mla.kv_a_norm", st.read_f32(hfP + "attention.kv_a_layernorm.weight"), 1u, c.kvLoraRank);
 
             // Split kv_b_proj [heads * (nope + v), kvLora] -> W_UK_T [heads, kvLora, nope] + W_UV [heads, v, kvLora] FP16
@@ -473,19 +532,25 @@ void Checkpoint::load_exl3_ling_dir(const std::filesystem::path &dir) {
               auto wgp = read_matrix(hfP + "attention.g_proj", n1, k1);
               reg_bf16(shP + "mla.g_proj", wgp, n1, k1);
             }
-            auto wdn = read_matrix(hfP + "attention.dense", n1, k1);
-            reg_i8(shP + "mla.dense", wdn.data(), n1, k1);
+            if (exl3_ok(hfP + "attention.dense")) reg_exl3(shP + "mla.dense", hfP + "attention.dense");
+            else { auto wdn = read_matrix(hfP + "attention.dense", n1, k1); reg_i8(shP + "mla.dense", wdn.data(), n1, k1); fallbackI8.fetch_add(1); }
           }
 
           // MLP: Dense (L < firstKDenseReplace) or MoE (L >= firstKDenseReplace)
           if (L < c.firstKDenseReplace) {
             uint32_t n1 = 0, k1 = 0, n2 = 0, k2 = 0;
-            auto wg = read_matrix(hfP + "mlp.gate_proj", n1, k1);
-            auto wu = read_matrix(hfP + "mlp.up_proj", n2, k2);
-            wg.insert(wg.end(), wu.begin(), wu.end());
-            reg_i8(shP + "mlp.gate_up", wg.data(), n1 + n2, k1);
-            auto wd = read_matrix(hfP + "mlp.down_proj", n1, k1);
-            reg_i8(shP + "mlp.down", wd.data(), n1, k1);
+            if (exl3_ok(hfP + "mlp.gate_proj") && exl3_ok(hfP + "mlp.up_proj")) {
+              reg_exl3(shP + "mlp.gate", hfP + "mlp.gate_proj");
+              reg_exl3(shP + "mlp.up", hfP + "mlp.up_proj");
+            } else {
+              auto wg = read_matrix(hfP + "mlp.gate_proj", n1, k1);
+              auto wu = read_matrix(hfP + "mlp.up_proj", n2, k2);
+              wg.insert(wg.end(), wu.begin(), wu.end());
+              reg_i8(shP + "mlp.gate_up", wg.data(), n1 + n2, k1);
+              fallbackI8.fetch_add(1);
+            }
+            if (exl3_ok(hfP + "mlp.down_proj")) reg_exl3(shP + "mlp.down", hfP + "mlp.down_proj");
+            else { auto wd = read_matrix(hfP + "mlp.down_proj", n1, k1); reg_i8(shP + "mlp.down", wd.data(), n1, k1); fallbackI8.fetch_add(1); }
           } else {
             auto rt = st.read_f32(hfP + "mlp.gate.weight");
             reg_bf16(shP + "moe.router", rt, c.experts, H);
@@ -494,12 +559,18 @@ void Checkpoint::load_exl3_ling_dir(const std::filesystem::path &dir) {
 
             if (c.numSharedExperts > 0u) {
               uint32_t n1 = 0, k1 = 0, n2 = 0, k2 = 0;
-              auto wg = read_matrix(hfP + "mlp.shared_experts.gate_proj", n1, k1);
-              auto wu = read_matrix(hfP + "mlp.shared_experts.up_proj", n2, k2);
-              wg.insert(wg.end(), wu.begin(), wu.end());
-              reg_i8(shP + "moe.shared.gate", wg.data(), n1 + n2, k1);
-              auto wd = read_matrix(hfP + "mlp.shared_experts.down_proj", n1, k1);
-              reg_i8(shP + "moe.shared.down", wd.data(), n1, k1);
+              if (exl3_ok(hfP + "mlp.shared_experts.gate_proj") && exl3_ok(hfP + "mlp.shared_experts.up_proj")) {
+                reg_exl3(shP + "moe.shared.gate", hfP + "mlp.shared_experts.gate_proj");
+                reg_exl3(shP + "moe.shared.up", hfP + "mlp.shared_experts.up_proj");
+              } else {
+                auto wg = read_matrix(hfP + "mlp.shared_experts.gate_proj", n1, k1);
+                auto wu = read_matrix(hfP + "mlp.shared_experts.up_proj", n2, k2);
+                wg.insert(wg.end(), wu.begin(), wu.end());
+                reg_i8(shP + "moe.shared.gate", wg.data(), n1 + n2, k1);
+                fallbackI8.fetch_add(1);
+              }
+              if (exl3_ok(hfP + "mlp.shared_experts.down_proj")) reg_exl3(shP + "moe.shared.down", hfP + "mlp.shared_experts.down_proj");
+              else { auto wd = read_matrix(hfP + "mlp.shared_experts.down_proj", n1, k1); reg_i8(shP + "moe.shared.down", wd.data(), n1, k1); fallbackI8.fetch_add(1); }
             }
           }
         }
@@ -513,6 +584,8 @@ void Checkpoint::load_exl3_ling_dir(const std::filesystem::path &dir) {
   if (errPtr) std::rethrow_exception(errPtr);
 
   double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count();
+  std::fprintf(stderr, "exl3-ling: dense native_exl3=%u fallback_i8=%u (dense_i8=%d min_n=%u)\n",
+               nativeDense.load(), fallbackI8.load(), denseI8 ? 1 : 0, denseMinN);
   std::fprintf(stderr, "exl3-ling: loaded %s (%u layers, mul1, experts=%ubpw, head=%ubpw) in %.2f s\n",
                dir.filename().c_str(), c.layers, sampleExpertBits,
                weights_.at("text.output_head").exl3Bits, sec);

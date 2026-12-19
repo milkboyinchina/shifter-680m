@@ -108,13 +108,14 @@ def run_memory_audit():
                     + H * 4 + 2 * dense_ff * 4 + E * 4 + 8 * 4 + 9 * 4 + 2 * shared_ff * 4 + H * 4)
             + M * (4608 + 2 * moe_ff * 4 + H * 4 + 12)
             + mla_part_bytes
+            + tmax * 9472
         )
 
     Tmax = 512
     scratch_bytes = scratch_for(Tmax)
     # ENGINE_LING_CHUNK growth is linear in Tmax: scratch and io_embed deltas.
-    assert scratch_for(1024) - scratch_for(512) == 179456000
-    assert scratch_for(2048) - scratch_for(1024) == 358912000
+    assert scratch_for(1024) - scratch_for(512) == 184305664
+    assert scratch_for(2048) - scratch_for(1024) == 368611328
     assert 512 * H * 4 == 3 * 1024 * 1024  # io_embed per 512-token step
 
     print("=== K16 MEMORY & STATE AUDIT (inclusionAI/Ling-3.0-tiny, bailing_hybrid) ===")
@@ -228,6 +229,61 @@ def test_ling_prefill_config(repo_root):
     assert chunk_cap(1024, opt_chunk=256) == 256
     print("PASS [ling_prefill_config]: chunk default 512 (max 2048), strict|mid|flat schedule; "
           "per-MLA-layer submits preserved")
+
+
+def test_ling_dense_exl3_contract(repo_root):
+    """P3-T1: native dense EXL3 registration, dispatch, and record bounds."""
+    ling_path = os.path.join(repo_root, "src", "ling.hpp")
+    loader_path = os.path.join(repo_root, "src", "exl3_ling.hpp")
+
+    def read(path):
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read()
+
+    ling = read(ling_path)
+    loader = read(loader_path)
+    gemv = read(os.path.join(repo_root, "src", "shaders", "exl3_gemv.comp"))
+    gemm = read(os.path.join(repo_root, "src", "shaders", "exl3_gemm_rdna2.comp"))
+    newq = read(os.path.join(repo_root, "src", "shaders", "ling_exl3_quant_rdna2.comp"))
+
+    # Loader: env gates, zero-copy registration, split gate/up, non-128 fallback.
+    assert "ENGINE_LING_DENSE_I8" in loader
+    assert "ENGINE_LING_DENSE_EXL3_MIN_N" in loader
+    assert "native_exl3=%u fallback_i8=%u" in loader
+    assert "(N % 128u) != 0u || (K % 128u) != 0u" in loader
+    assert 'exl3_ok(hfP + "attention.kv_a_proj_with_mqa", 640u)' in loader
+    assert 'reg_exl3(shP + "mlp.gate"' in loader and 'reg_exl3(shP + "mlp.up"' in loader
+    assert 'reg_exl3(shP + "moe.shared.gate"' in loader
+    assert 'reg_exl3(shP + "moe.shared.up"' in loader
+    assert 'direct_[name + ".trellis"] = {tr.data, tr.size};' in loader
+
+    # Runtime: wide quant path, dense cnt/off, native dispatch and fallback.
+    assert 'reg("exl3_a_dense", uint64_t(Tmax) * 9472u);' in ling
+    assert 'denseCnt_ = gpu_.alloc_host(8u' in ling
+    assert 'pipe_["exl3_quant_4608_r1"] = mk("ling_exl3_quant_rdna2"' in ling
+    assert 'pipe_["exl3_quant_2048_r1"]' in ling and 'pipe_["exl3_quant_256_r1"]' in ling
+    assert "if (w.codec == sq::Codec::EXL3)" in ling
+    assert 'ck_.has_weight(p + "mlp.gate")' in ling
+    assert 'ck_.has_weight(p + "moe.shared.gate")' in ling
+
+    # Record bounds: every K fits its activation-record stride.
+    for K in (256, 512, 1536, 2048):
+        assert 16 + 2 * K <= 4608, K
+    assert 16 + 2 * 4608 == 9232 and 9232 <= 9472
+
+    # Bias correction must not depend on K (gemv biasTerm / gemm tokBias).
+    for src, tag in ((gemv, "biasTerm"), (gemm, "tokBias")):
+        lines = [ln for ln in src.splitlines()
+                 if tag in ln and "=" in ln and not ln.strip().startswith("shared")]
+        assert lines, tag
+        assert all("p.K" not in ln for ln in lines), (tag, lines)
+
+    # New quantizer is additive, fixed 256 threads, and has no cooperative matrix.
+    assert "layout(local_size_x = 256) in;" in newq
+    assert "const uint WAVES = 8u;" in newq
+    assert "GL_KHR_cooperative_matrix" not in newq
+    print("PASS [ling_dense_exl3]: native dense registration + split gate/up + K<=2048/4608 "
+          "quant paths, K-independent bias, 0 cooperative-matrix hits")
 
 
 def test_ling_profile_contract(repo_root):
@@ -844,6 +900,7 @@ def main():
     run_memory_audit()
     test_ling_counter_sizing(repo_root)
     test_ling_prefill_config(repo_root)
+    test_ling_dense_exl3_contract(repo_root)
     test_ling_profile_contract(repo_root)
     test_kda_golden()
     test_mla_absorbed_vs_naive()

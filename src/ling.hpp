@@ -123,13 +123,23 @@ void Model::ling_upload_weights() {
       add_w(p + "mla.dense");
     }
     if (L < c.firstKDenseReplace) {
-      add_w(p + "mlp.gate_up");
+      if (ck_.has_weight(p + "mlp.gate")) {
+        add_w(p + "mlp.gate");
+        add_w(p + "mlp.up");
+      } else {
+        add_w(p + "mlp.gate_up");
+      }
       add_w(p + "mlp.down");
     } else {
       add_w(p + "moe.router");
       add_w(p + "moe.expert_bias");
       if (c.numSharedExperts > 0u) {
-        add_w(p + "moe.shared.gate");
+        if (ck_.has_weight(p + "moe.shared.gate")) {
+          add_w(p + "moe.shared.gate");
+          add_w(p + "moe.shared.up");
+        } else {
+          add_w(p + "moe.shared.gate");
+        }
         add_w(p + "moe.shared.down");
       }
       add_w(p + "moe.experts.0.gate");
@@ -250,6 +260,15 @@ void Model::ling_init(const std::filesystem::path &spv) {
   // EXL3 mul1 quantizers & kernels (routed experts: 3/4-bit; lm_head: 3/4/5-bit)
   pipe_["exl3_quant_1536_r1"] = mk("exl3_quant", sizeof(LingExl3QuantPush), {(1536u / 128u) * 32u, 0u, 0u, 1u});
   pipe_["exl3_quant_1536_r0"] = mk("exl3_quant", sizeof(LingExl3QuantPush), {(1536u / 128u) * 32u, 0u, 0u, 0u});
+  pipe_["exl3_quant_256_r1"] = mk("exl3_quant", sizeof(LingExl3QuantPush), {(256u / 128u) * 32u, 0u, 0u, 1u});
+  pipe_["exl3_quant_256_r0"] = mk("exl3_quant", sizeof(LingExl3QuantPush), {(256u / 128u) * 32u, 0u, 0u, 0u});
+  pipe_["exl3_quant_2048_r1"] = mk("exl3_quant", sizeof(LingExl3QuantPush), {(2048u / 128u) * 32u, 0u, 0u, 1u});
+  pipe_["exl3_quant_2048_r0"] = mk("exl3_quant", sizeof(LingExl3QuantPush), {(2048u / 128u) * 32u, 0u, 0u, 0u});
+  // K=4608 exceeds exl3_quant's 1024-thread limit: wave-looping additive variant.
+  pipe_["exl3_quant_4608_r1"] = mk("ling_exl3_quant_rdna2", sizeof(LingExl3QuantPush), {0u, 1u});
+  pipe_["exl3_quant_4608_r0"] = mk("ling_exl3_quant_rdna2", sizeof(LingExl3QuantPush), {0u, 0u});
+  pipe_["exl3_quant_swiglu_4608_r1"] = mk("ling_exl3_quant_rdna2", sizeof(LingExl3QuantPush), {1u, 1u});
+  pipe_["exl3_quant_swiglu_4608_r0"] = mk("ling_exl3_quant_rdna2", sizeof(LingExl3QuantPush), {1u, 0u});
   pipe_["exl3_quant_swiglu_512_r1"] = mk("exl3_quant", sizeof(LingExl3QuantPush), {(512u / 128u) * 32u, 1u, 0u, 1u});
   pipe_["exl3_quant_swiglu_512_r0"] = mk("exl3_quant", sizeof(LingExl3QuantPush), {(512u / 128u) * 32u, 1u, 0u, 0u});
   for (uint32_t bits : {3u, 4u, 5u}) {
@@ -337,6 +356,8 @@ void Model::ling_init(const std::filesystem::path &spv) {
   reg("ys", uint64_t(Tmax) * H * 4u);
   const uint32_t M = Tmax * c.topK;
   reg("exl3_a", uint64_t(std::max<uint32_t>(M, Tmax)) * 4608u);
+  // K=4608 activation records (16 + 2*4608 = 9232 B) need a wider stride.
+  reg("exl3_a_dense", uint64_t(Tmax) * 9472u);
   reg("gu", uint64_t(M) * 2u * c.expertFf * 4u);
   reg("yd", uint64_t(M + 1u) * H * 4u);
   // group.comp has 256 invocations and writes cnt[0..255]/off[0..255]
@@ -355,6 +376,13 @@ void Model::ling_init(const std::filesystem::path &spv) {
   ioLogitsOff_ = H * 4u + 256u;
   ioEmbedOff_ = (ioLogitsOff_ + uint64_t(std::max<uint32_t>(c.vocab, headN)) * 4u + 4095ull) & ~4095ull;
   io_ = gpu_.alloc_host(ioEmbedOff_ + uint64_t(Tmax) * H * 4u, "ling io");
+  // Dense exl3_gemm_rdna2 (tiles == 0) reads cnt[0] = tokens and off[0] = 0.
+  denseCnt_ = gpu_.alloc_host(8u, "ling dense cnt");
+  {
+    auto *dc = static_cast<uint32_t *>(denseCnt_.map);
+    dc[0] = 1u;
+    dc[1] = 0u;
+  }
 
   if (lingProf_.hist) {
     lingProf_.histLayers = 0;
@@ -588,6 +616,51 @@ void Model::ling_linear_i8(const std::string &wname, uint64_t inAddr, uint32_t T
   gpu_.barrier();
 }
 
+void Model::ling_linear_exl3(const std::string &wname, uint64_t inAddr, uint32_t T,
+                             uint64_t outAddr, uint32_t outStride, uint32_t outColOff,
+                             bool swiglu) {
+  const auto &w = ck_.weight(wname);
+  const uint32_t K = uint32_t(w.k), N = uint32_t(w.n);
+  const bool r1 = (T == 1u);
+  // exl3_a stride is 4608 B, enough for K <= 2048 (16 + 2K <= 4112).
+  const bool wide = K > 2048u;
+  const uint64_t aRec = scratch_.address + off_[wide ? "exl3_a_dense" : "exl3_a"];
+  const uint32_t aStride = wide ? 9472u : 4608u;
+
+  std::string qp;
+  if (wide) qp = swiglu ? "exl3_quant_swiglu_4608" : "exl3_quant_4608";
+  else if (swiglu) qp = "exl3_quant_swiglu_512";
+  else qp = "exl3_quant_" + std::to_string(K);
+  qp += r1 ? "_r1" : "_r0";
+
+  LingExl3QuantPush q{inAddr, addr(w.suh), 0, 0, aRec, K,
+                      swiglu ? 2u * K : (r1 ? 0u : K), aStride, 0};
+  gpu_.dispatch(pipe_.at(qp), q, T);
+  gpu_.barrier();
+
+  if (r1) {
+    LingExl3GemvPush g{addr(w.core), aRec, addr(w.svh), outAddr, 0, K, N, 0, aStride,
+                       outStride, outColOff};
+    gpu_.dispatch(pipe_.at("exl3_gemv_" + std::to_string(w.exl3Bits)), g, N / 128u, 1u);
+  } else {
+    LingExl3GemmPush g{addr(w.core), aRec, addr(w.svh), outAddr, denseCnt_.address,
+                       denseCnt_.address + 4u, 0, K, N, 0, aStride, outStride, outColOff};
+    gpu_.dispatch(pipe_.at("exl3_gemm_" + std::to_string(w.exl3Bits)), g, N / 128u,
+                  (T + 63u) / 64u, 1u);
+  }
+  gpu_.barrier();
+}
+
+void Model::ling_dense(const std::string &wname, uint64_t inAddr, uint32_t T,
+                       uint64_t outAddr, uint32_t outStride, uint32_t outColOff,
+                       bool swiglu) {
+  const auto &w = ck_.weight(wname);
+  if (w.codec == sq::Codec::EXL3)
+    ling_linear_exl3(wname, inAddr, T, outAddr, outStride, outColOff, swiglu);
+  else
+    ling_linear_i8(wname, inAddr, T, outAddr, swiglu);
+}
+
 void Model::ling_linear_bf16(const std::string &wname, uint64_t inAddr, uint32_t T,
                              uint64_t outAddr) {
   const auto &w = ck_.weight(wname);
@@ -621,11 +694,11 @@ void Model::ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, u
     const uint64_t sAddr = state_.address + uint64_t(kdaIdx) * kdaLayerBytes;
     const uint64_t ringAddr = sAddr + uint64_t(c.heads) * 128u * 128u * 4u;
 
-    ling_linear_i8(p + "kda.qkv", R("xn"), T, R("qkv"));
+    ling_dense(p + "kda.qkv", R("xn"), T, R("qkv"), C);
     ling_stamp("kda.qkv");
-    ling_linear_i8(p + "kda.f", R("xn"), T, R("kda_f"));
+    ling_dense(p + "kda.f", R("xn"), T, R("kda_f"), c.heads * c.headDim);
     ling_stamp("kda.f");
-    ling_linear_i8(p + "kda.g", R("xn"), T, R("kda_g"));
+    ling_dense(p + "kda.g", R("xn"), T, R("kda_g"), c.heads * c.headDim);
     ling_stamp("kda.g");
     ling_linear_bf16(p + "kda.b", R("xn"), T, R("kda_b"));
     ling_stamp("kda.b");
@@ -650,20 +723,20 @@ void Model::ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, u
     gpu_.barrier();
     ling_stamp("kda.rec");
 
-    ling_linear_i8(p + "kda.o", R("attn_o"), T, R("tmp"));
+    ling_dense(p + "kda.o", R("attn_o"), T, R("tmp"), H);
     ling_stamp("kda.o");
   } else {
     const uint64_t kvSlice = kv_.address + uint64_t(mlaIdx) * opt_.capacity * kvElemBytes_;
-    ling_linear_i8(p + "mla.q_a", R("xn"), T, R("qa"));
+    ling_dense(p + "mla.q_a", R("xn"), T, R("qa"), c.qLoraRank);
     ling_stamp("mla.q_a");
     NormPush qn{R("qa"), addr(p + "mla.q_a_norm"), R("qan"), 0, c.qLoraRank, 0u, c.eps};
     gpu_.dispatch(pipe_.at("rmsnorm"), qn, T);
     gpu_.barrier();
     ling_stamp("mla.q_a_norm");
 
-    ling_linear_i8(p + "mla.q_b", R("qan"), T, R("qb"));
+    ling_dense(p + "mla.q_b", R("qan"), T, R("qb"), c.heads * (c.qkNopeHeadDim + c.qkRopeHeadDim));
     ling_stamp("mla.q_b");
-    ling_linear_i8(p + "mla.kv_a", R("xn"), T, R("kva"));
+    ling_dense(p + "mla.kv_a", R("xn"), T, R("kva"), 640u);
     ling_stamp("mla.kv_a");
     if (c.mlaHeadGate) {
       ling_linear_bf16(p + "mla.g_proj", R("xn"), T, R("mgate"));
@@ -714,7 +787,7 @@ void Model::ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, u
     gpu_.barrier();
     ling_stamp("mla.proj_v");
 
-    ling_linear_i8(p + "mla.dense", R("attn_o"), T, R("tmp"));
+    ling_dense(p + "mla.dense", R("attn_o"), T, R("tmp"), H);
     ling_stamp("mla.dense");
   }
 
@@ -726,9 +799,14 @@ void Model::ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, u
 
   // 4. MLP: Dense (L < firstKDenseReplace) or MoE (L >= firstKDenseReplace)
   if (L < c.firstKDenseReplace) {
-    ling_linear_i8(p + "mlp.gate_up", R("xn"), T, R("dense_gu"));
+    if (ck_.has_weight(p + "mlp.gate")) {
+      ling_dense(p + "mlp.gate", R("xn"), T, R("dense_gu"), 2u * c.denseFf, 0u);
+      ling_dense(p + "mlp.up", R("xn"), T, R("dense_gu"), 2u * c.denseFf, c.denseFf);
+    } else {
+      ling_dense(p + "mlp.gate_up", R("xn"), T, R("dense_gu"));
+    }
     ling_stamp("mlp.gate_up");
-    ling_linear_i8(p + "mlp.down", R("dense_gu"), T, R("tmp"), true);
+    ling_dense(p + "mlp.down", R("dense_gu"), T, R("tmp"), H, 0u, true);
     ling_stamp("mlp.down");
     CombinePush addOnly{R("x"), R("tmp"), 0, T * H, 0u};
     gpu_.dispatch(pipe_.at("combine"), addOnly, (T * H + 255u) / 256u);
@@ -746,9 +824,14 @@ void Model::ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, u
 
     // Shared expert (for T == 1, place directly in yd[topK] so combine.comp adds routed + shared in one pass)
     if (c.numSharedExperts > 0u) {
-      ling_linear_i8(p + "moe.shared.gate", R("xn"), T, R("sh_gu"));
+      if (ck_.has_weight(p + "moe.shared.gate")) {
+        ling_dense(p + "moe.shared.gate", R("xn"), T, R("sh_gu"), 2u * c.sharedFf, 0u);
+        ling_dense(p + "moe.shared.up", R("xn"), T, R("sh_gu"), 2u * c.sharedFf, c.sharedFf);
+      } else {
+        ling_dense(p + "moe.shared.gate", R("xn"), T, R("sh_gu"));
+      }
       const uint64_t shDst = (T == 1u) ? (R("yd") + uint64_t(c.topK) * H * 4u) : R("ys");
-      ling_linear_i8(p + "moe.shared.down", R("sh_gu"), T, shDst, true);
+      ling_dense(p + "moe.shared.down", R("sh_gu"), T, shDst, H, 0u, true);
     }
     ling_stamp("moe.shared");
 
@@ -947,6 +1030,7 @@ void Model::ling_prefill(const std::vector<uint32_t> &ids) {
     }
     const uint32_t T = std::min<uint32_t>(maxT, total - done);
     const uint32_t chunkStart = pos_;
+    if (uint32_t *dc = static_cast<uint32_t *>(denseCnt_.map)) dc[0] = T;
     ling_begin_call();
     float *embDst = reinterpret_cast<float *>(static_cast<uint8_t *>(io_.map) + ioEmbedOff_);
     for (uint32_t t = 0; t < T; ++t)

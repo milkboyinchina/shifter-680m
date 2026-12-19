@@ -58,6 +58,8 @@ int main(int argc, char **argv) {
     return 2;
   }
   bool ok = true;
+  // Keep the pre-P3 legacy assertions on the INT8 dense path.
+  setenv("ENGINE_LING_DENSE_I8", "1", 1);
 
   // 1. Positive load + fused KDA (F-01/F-02) + single-shard (F-03) equivalence tests
   try {
@@ -152,6 +154,49 @@ int main(int argc, char **argv) {
     }
     std::printf("PASS [padded_lm_head]: vocab=%u with padded lm_head trellis N=%llu preserved\n",
                 cp.vocab, (unsigned long long)hwp.n);
+
+    // 1d. P3-T1 native dense EXL3 registration (default), split gate/up, min-N fallback
+    unsetenv("ENGINE_LING_DENSE_I8");
+    {
+      sq::Checkpoint cn(argv[2]);
+      auto need = [&](bool cond, const char *what) {
+        if (!cond) std::fprintf(stderr, "FAIL [native_dense]: %s\n", what);
+        return cond;
+      };
+      const auto &qkv = cn.weight("text.layers.0.kda.qkv");
+      const auto &qa = cn.weight("text.layers.3.mla.q_a");
+      const auto &qb = cn.weight("text.layers.3.mla.q_b");
+      const auto &dn = cn.weight("text.layers.3.mla.dense");
+      const auto &kva = cn.weight("text.layers.3.mla.kv_a");
+      ok &= need(qkv.codec == sq::Codec::EXL3 && qkv.exl3Bits == 4u && qkv.n == 768u && qkv.k == 256u,
+                 "fused kda.qkv should be native EXL3 768x256");
+      ok &= need(qa.codec == sq::Codec::EXL3 && qa.n == 256u && qa.k == 256u,
+                 "mla.q_a should be native EXL3 256x256");
+      ok &= need(qb.codec == sq::Codec::EXL3 && qb.n == 384u && qb.k == 256u,
+                 "mla.q_b should be native EXL3 384x256");
+      ok &= need(dn.codec == sq::Codec::EXL3 && dn.n == 256u && dn.k == 256u,
+                 "mla.dense should be native EXL3 256x256");
+      ok &= need(kva.codec == sq::Codec::I8 && kva.n == 640u,
+                 "mla.kv_a (.weight 576) must stay INT8 padded to 640");
+      ok &= need(qa.core == "text.layers.3.mla.q_a.trellis" &&
+                     qa.suh == "text.layers.3.mla.q_a.suh" && qa.svh == "text.layers.3.mla.q_a.svh",
+                 "native dense weight must point at zero-copy trellis/suh/svh tensors");
+      ok &= need(cn.has_weight("text.layers.0.mlp.gate") && cn.has_weight("text.layers.0.mlp.up") &&
+                     !cn.has_weight("text.layers.0.mlp.gate_up"),
+                 "layer-0 MLP must register split gate/up (no fused gate_up)");
+      ok &= need(cn.has_weight("text.layers.1.moe.shared.gate") &&
+                     cn.has_weight("text.layers.1.moe.shared.up") &&
+                     !cn.has_weight("text.layers.1.moe.shared.gate_up"),
+                 "shared expert must register split gate/up (no fused gate_up)");
+      if (ok) std::printf("PASS [native_dense]: zero-copy EXL3 dense + split gate/up, kv_a INT8 fallback\n");
+
+      setenv("ENGINE_LING_DENSE_EXL3_MIN_N", "100000", 1);
+      sq::Checkpoint cm(argv[2]);
+      ok &= need(cm.weight("text.layers.3.mla.q_a").codec == sq::Codec::I8,
+                 "ENGINE_LING_DENSE_EXL3_MIN_N must fall back to INT8");
+      unsetenv("ENGINE_LING_DENSE_EXL3_MIN_N");
+      if (ok) std::printf("PASS [native_dense_min_n]: MIN_N fallback to INT8\n");
+    }
   } catch (const std::exception &e) {
     std::fprintf(stderr, "FAIL [good_load]: unexpected exception: %s\n", e.what());
     return 1;
