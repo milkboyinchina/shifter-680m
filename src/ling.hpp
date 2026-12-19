@@ -34,6 +34,15 @@ bool ling_env_enabled(const char *name) {
   return v && std::strcmp(v, "1") == 0;
 }
 
+uint32_t ling_env_u32(const char *name, uint32_t fallback) {
+  const char *v = std::getenv(name);
+  if (!v || !*v) return fallback;
+  char *end = nullptr;
+  unsigned long n = std::strtoul(v, &end, 10);
+  if (!end || *end != '\0') return fallback;
+  return uint32_t(n);
+}
+
 struct LingHistStats {
   uint32_t active = 0, min = 0, max = 0, tiles = 0;
   double median = 0.0, p90 = 0.0;
@@ -195,6 +204,15 @@ void Model::ling_init(const std::filesystem::path &spv) {
   lingProf_.hist = ling_env_enabled("ENGINE_LING_PROFILE_HIST");
   lingProf_.enabled = ling_env_enabled("ENGINE_LING_PROFILE") || lingProf_.hist;
   lingMlaLegacy_ = ling_env_enabled("ENGINE_LING_MLA_LEGACY");
+  lingPosSchedule_ = 0u;
+  if (const char *sched = std::getenv("ENGINE_LING_POS_SCHEDULE"); sched && *sched) {
+    if (std::strcmp(sched, "mid") == 0) lingPosSchedule_ = 1u;
+    else if (std::strcmp(sched, "flat") == 0) lingPosSchedule_ = 2u;
+    else if (std::strcmp(sched, "strict") != 0)
+      std::fprintf(stderr,
+                   "ling: unknown ENGINE_LING_POS_SCHEDULE='%s' (strict|mid|flat), using strict\n",
+                   sched);
+  }
   const auto &c = ck_.config();
   const bool hasCoop = gpu_.info().cooperativeMatrix;
   auto mk = [&](const char *name, uint32_t push, std::vector<uint32_t> spec = {}) {
@@ -272,9 +290,17 @@ void Model::ling_init(const std::filesystem::path &spv) {
   kv_ = gpu_.alloc(kvTotalBytes, "ling mla kv");
   kvCommitted_ = opt_.capacity;
 
-  // Scratch buffer sized for prefill chunk (cap at 512 tokens to bound K16 GTT footprint)
-  if (opt_.chunk > 512u) opt_.chunk = 512u;
+  // Scratch buffer sized for the prefill chunk. The default 512 cap bounds the
+  // K16 GTT footprint; ENGINE_LING_CHUNK raises it (max 2048) only for a
+  // measured TDR-headroom window.
+  const uint32_t chunkEnv = ling_env_u32("ENGINE_LING_CHUNK", 512u);
+  const uint32_t chunkCap = std::min<uint32_t>(
+      std::min<uint32_t>(chunkEnv, 2048u), std::max<uint32_t>(1u, opt_.capacity));
+  if (opt_.chunk > chunkCap) opt_.chunk = chunkCap;
   const uint32_t Tmax = std::max<uint32_t>(1u, opt_.chunk);
+  if (chunkEnv != 512u || lingPosSchedule_ != 0u)
+    std::fprintf(stderr, "ling_prefill_config: chunk=%u pos_schedule=%s\n", opt_.chunk,
+                 lingPosSchedule_ == 0u ? "strict" : lingPosSchedule_ == 1u ? "mid" : "flat");
   const uint32_t H = c.hidden;
   const uint32_t A8S = 5120u; // 512-B header + up to 4608 INT8 codes
   uint64_t at = 0;
@@ -911,11 +937,14 @@ void Model::ling_prefill(const std::vector<uint32_t> &ids) {
   uint32_t chunk = 0;
   for (uint32_t done = 0; done < total; ++chunk) {
     // Keep per-submit GPU duration well below the 2 s AMDGPU TDR watchdog as MLA KV grows.
+    // strict = original chart; mid = keep the full chunk until pos 4096; flat = full chunk always.
     uint32_t maxT = opt_.chunk;
-    if (pos_ >= 65536u) maxT = std::min<uint32_t>(maxT, 32u);
-    else if (pos_ >= 16384u) maxT = std::min<uint32_t>(maxT, 64u);
-    else if (pos_ >= 4096u) maxT = std::min<uint32_t>(maxT, 128u);
-    else if (pos_ >= 1536u) maxT = std::min<uint32_t>(maxT, 256u);
+    if (lingPosSchedule_ != 2u) {
+      if (pos_ >= 65536u) maxT = std::min<uint32_t>(maxT, 32u);
+      else if (pos_ >= 16384u) maxT = std::min<uint32_t>(maxT, 64u);
+      else if (pos_ >= 4096u) maxT = std::min<uint32_t>(maxT, 128u);
+      else if (pos_ >= 1536u && lingPosSchedule_ == 0u) maxT = std::min<uint32_t>(maxT, 256u);
+    }
     const uint32_t T = std::min<uint32_t>(maxT, total - done);
     const uint32_t chunkStart = pos_;
     ling_begin_call();

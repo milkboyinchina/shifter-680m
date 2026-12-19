@@ -96,18 +96,26 @@ def run_memory_audit():
     kda_state_bytes = L_kda * heads * head_dim * head_dim * 4  # 18.0 MiB
     conv_state_bytes = L_kda * 3 * (3 * heads * head_dim) * 4  # 1.266 MiB
 
-    # Prefill scratch (chunk = 512)
-    Tmax = 512
-    M = Tmax * 8
+    # Prefill scratch (chunk = 512 default; 1024/2048 via ENGINE_LING_CHUNK)
     mla_part_bytes = 64 * heads * (kv_lora + 2) * 4
-    scratch_bytes = (
-        Tmax * (2 * H * 4 + 5120 + 2 * 6144 * 4 + 2 * 2048 * 4 + 16 * 4 + 2048 * 4
-                + 2 * 256 * 4 + 3072 * 4 + 640 * 4 + 16 * 576 * 4 + 16 * 512 * 4 + 16 * 4
-                + H * 4 + 2 * dense_ff * 4 + E * 4 + 8 * 4 + 9 * 4 + 2 * shared_ff * 4 + H * 4)
-        + M * (4608 + 2 * moe_ff * 4 + H * 4 + 12)
-        + mla_part_bytes
-    )
     assert mla_part_bytes == 2105344
+
+    def scratch_for(tmax):
+        M = tmax * 8
+        return (
+            tmax * (2 * H * 4 + 5120 + 2 * 6144 * 4 + 2 * 2048 * 4 + 16 * 4 + 2048 * 4
+                    + 2 * 256 * 4 + 3072 * 4 + 640 * 4 + 16 * 576 * 4 + 16 * 512 * 4 + 16 * 4
+                    + H * 4 + 2 * dense_ff * 4 + E * 4 + 8 * 4 + 9 * 4 + 2 * shared_ff * 4 + H * 4)
+            + M * (4608 + 2 * moe_ff * 4 + H * 4 + 12)
+            + mla_part_bytes
+        )
+
+    Tmax = 512
+    scratch_bytes = scratch_for(Tmax)
+    # ENGINE_LING_CHUNK growth is linear in Tmax: scratch and io_embed deltas.
+    assert scratch_for(1024) - scratch_for(512) == 179456000
+    assert scratch_for(2048) - scratch_for(1024) == 358912000
+    assert 512 * H * 4 == 3 * 1024 * 1024  # io_embed per 512-token step
 
     print("=== K16 MEMORY & STATE AUDIT (inclusionAI/Ling-3.0-tiny, bailing_hybrid) ===")
     mib = 1024 * 1024
@@ -122,7 +130,9 @@ def run_memory_audit():
     print(f"Host mmap embeddings (BF16 / 6bpw): {embed_bf16 / mib:8.2f} MiB / {embed_exl3_6b / mib:.2f} MiB")
     print(f"KDA recurrent + conv state:         {(kda_state_bytes + conv_state_bytes) / mib:8.2f} MiB (18.00 + 1.27 MiB)")
     print(f"MLA split-K partial:                {mla_part_bytes / mib:8.2f} MiB")
-    print(f"Prefill scratch (chunk=512):        {scratch_bytes / mib:8.2f} MiB")
+    for tmax in (512, 1024, 2048):
+        print(f"Prefill scratch (chunk={tmax:4d}):      {scratch_for(tmax) / mib:8.2f} MiB "
+              f"(+ io_embed {tmax * H * 4 / mib:.2f} MiB)")
     print("")
     base_4b = dense_gpu_bytes + routed_exl3_4b + head_exl3_5b + kda_state_bytes + conv_state_bytes + scratch_bytes
     base_3b = dense_gpu_bytes + routed_exl3_3b + head_exl3_4b + kda_state_bytes + conv_state_bytes + scratch_bytes
@@ -166,6 +176,58 @@ def test_ling_counter_sizing(repo_root):
     assert 2 * (cnt_bytes - e * 4) == 1024
     print("PASS [ling_counter_sizing]: E=128 cnt=1024 B off=1024 B (+1024 B total); "
           "group.comp remains local_size_x=256")
+
+
+def test_ling_prefill_config(repo_root):
+    """P2-T1: ENGINE_LING_CHUNK / ENGINE_LING_POS_SCHEDULE gates and defaults."""
+    ling_path = os.path.join(repo_root, "src", "ling.hpp")
+    model_path = os.path.join(repo_root, "src", "model.hpp")
+    with open(ling_path, "r", encoding="utf-8") as f:
+        ling = f.read()
+    with open(model_path, "r", encoding="utf-8") as f:
+        model = f.read()
+
+    # Source contract: env names, 2048 clamp, default 512, schedule parsing.
+    assert 'ling_env_u32("ENGINE_LING_CHUNK", 512u)' in ling
+    assert 'std::min<uint32_t>(chunkEnv, 2048u)' in ling
+    assert "ENGINE_LING_POS_SCHEDULE" in ling
+    assert 'std::strcmp(sched, "mid")' in ling and 'std::strcmp(sched, "flat")' in ling
+    assert "uint32_t lingPosSchedule_ = 0;" in model
+    # Per-MLA-layer submit boundaries must survive the chunk change.
+    assert ling.count('ling_submit_wait(chunkStart, T, mlaIdx, "prefill_chunk"') == 2
+
+    def chunk_cap(chunk_env, capacity=131072, opt_chunk=4096):
+        return min(opt_chunk, min(min(int(chunk_env), 2048), max(1, capacity)))
+
+    def max_t(chunk, schedule, pos):
+        m = chunk
+        if schedule != "flat":
+            if pos >= 65536:
+                m = min(m, 32)
+            elif pos >= 16384:
+                m = min(m, 64)
+            elif pos >= 4096:
+                m = min(m, 128)
+            elif pos >= 1536 and schedule == "strict":
+                m = min(m, 256)
+        return m
+
+    # Defaults keep da33d19 behavior: chunk 512 + strict chart.
+    assert chunk_cap(512) == 512
+    assert [max_t(512, "strict", p) for p in (0, 1535, 1536, 4095, 4096, 16384, 65536)] == \
+        [512, 512, 256, 256, 128, 64, 32]
+    # P2-T2 bundle: chunk 1024 + mid keeps 1024 below pos 4096, old caps above.
+    assert chunk_cap(1024) == 1024
+    assert [max_t(1024, "mid", p) for p in (0, 1536, 4095, 4096, 16384, 65536)] == \
+        [1024, 1024, 1024, 128, 64, 32]
+    # Flat keeps the full chunk everywhere (only after a measured TDR check).
+    assert [max_t(2048, "flat", p) for p in (0, 4096, 16384, 65536, 131072)] == [2048] * 5
+    # Clamps.
+    assert chunk_cap(999999) == 2048
+    assert chunk_cap(2048, capacity=1024) == 1024
+    assert chunk_cap(1024, opt_chunk=256) == 256
+    print("PASS [ling_prefill_config]: chunk default 512 (max 2048), strict|mid|flat schedule; "
+          "per-MLA-layer submits preserved")
 
 
 def test_ling_profile_contract(repo_root):
@@ -781,6 +843,7 @@ def main():
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     run_memory_audit()
     test_ling_counter_sizing(repo_root)
+    test_ling_prefill_config(repo_root)
     test_ling_profile_contract(repo_root)
     test_kda_golden()
     test_mla_absorbed_vs_naive()

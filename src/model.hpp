@@ -301,6 +301,7 @@ private:
   bool isQwen4_ = false;
   bool isLing_ = false;
   bool lingMlaLegacy_ = false;
+  uint32_t lingPosSchedule_ = 0; // 0=strict (default chart), 1=mid (keep chunk < 4K), 2=flat
   uint32_t inkSlots_ = 0;
   uint32_t qsaLayers_ = 0;
   uint64_t pleRingOff_ = 0;
