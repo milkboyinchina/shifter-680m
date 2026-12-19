@@ -263,8 +263,8 @@ def test_ling_dense_exl3_contract(repo_root):
     assert 'pipe_["exl3_quant_4608_r1"] = mk("ling_exl3_quant_rdna2"' in ling
     assert 'pipe_["exl3_quant_2048_r1"]' in ling and 'pipe_["exl3_quant_256_r1"]' in ling
     assert "if (w.codec == sq::Codec::EXL3)" in ling
-    assert 'ck_.has_weight(p + "mlp.gate")' in ling
-    assert 'ck_.has_weight(p + "moe.shared.gate")' in ling
+    assert 'ck_.has_weight(p + "mlp.up")' in ling
+    assert 'ck_.has_weight(p + "moe.shared.up")' in ling
 
     # Record bounds: every K fits its activation-record stride.
     for K in (256, 512, 1536, 2048):

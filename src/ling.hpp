@@ -123,7 +123,7 @@ void Model::ling_upload_weights() {
       add_w(p + "mla.dense");
     }
     if (L < c.firstKDenseReplace) {
-      if (ck_.has_weight(p + "mlp.gate")) {
+      if (ck_.has_weight(p + "mlp.up")) {
         add_w(p + "mlp.gate");
         add_w(p + "mlp.up");
       } else {
@@ -134,7 +134,7 @@ void Model::ling_upload_weights() {
       add_w(p + "moe.router");
       add_w(p + "moe.expert_bias");
       if (c.numSharedExperts > 0u) {
-        if (ck_.has_weight(p + "moe.shared.gate")) {
+        if (ck_.has_weight(p + "moe.shared.up")) {
           add_w(p + "moe.shared.gate");
           add_w(p + "moe.shared.up");
         } else {
@@ -799,7 +799,7 @@ void Model::ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, u
 
   // 4. MLP: Dense (L < firstKDenseReplace) or MoE (L >= firstKDenseReplace)
   if (L < c.firstKDenseReplace) {
-    if (ck_.has_weight(p + "mlp.gate")) {
+    if (ck_.has_weight(p + "mlp.up")) {
       ling_dense(p + "mlp.gate", R("xn"), T, R("dense_gu"), 2u * c.denseFf, 0u);
       ling_dense(p + "mlp.up", R("xn"), T, R("dense_gu"), 2u * c.denseFf, c.denseFf);
     } else {
@@ -824,7 +824,7 @@ void Model::ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, u
 
     // Shared expert (for T == 1, place directly in yd[topK] so combine.comp adds routed + shared in one pass)
     if (c.numSharedExperts > 0u) {
-      if (ck_.has_weight(p + "moe.shared.gate")) {
+      if (ck_.has_weight(p + "moe.shared.up")) {
         ling_dense(p + "moe.shared.gate", R("xn"), T, R("sh_gu"), 2u * c.sharedFf, 0u);
         ling_dense(p + "moe.shared.up", R("xn"), T, R("sh_gu"), 2u * c.sharedFf, c.sharedFf);
       } else {
