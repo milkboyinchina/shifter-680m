@@ -18,6 +18,7 @@ Runs:
 import json
 import math
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -130,6 +131,69 @@ def run_memory_audit():
               f"GPU total 4b={tot_4b/gib:.3f} GiB, 3b={tot_3b/gib:.3f} GiB (K16 budget: 26.4 GiB = 8 VRAM + 18.4 GTT)")
         assert tot_4b < 12.0 * gib, "Unexpectedly large footprint!"
     print("PASS [memory_audit]: fits comfortably inside K16 8 GB VRAM + 18.4 GB GTT at 4K/32K/131K!\n")
+
+
+def test_ling_counter_sizing(repo_root):
+    """Regression for F-04: group.comp always writes 256 counter entries."""
+    ling_path = os.path.join(repo_root, "src", "ling.hpp")
+    group_path = os.path.join(repo_root, "src", "shaders", "group.comp")
+    with open(ling_path, "r", encoding="utf-8") as f:
+        ling = f.read()
+    with open(group_path, "r", encoding="utf-8") as f:
+        group = f.read()
+
+    assert "layout(local_size_x = 256) in;" in group
+    assert "U32(p.cnt).v[t] = c[t];" in group
+    assert "U32(p.off).v[t] = o[t];" in group
+    expr = r'reg\("(cnt|off)",\s*std::max<uint32_t>\(256u,\s*c\.experts\)\s*\*\s*4u\);'
+    assert len(re.findall(expr, ling)) == 2, "cnt/off must both use max(256, E) * 4"
+    assert 'reg("cnt", uint64_t(c.experts) * 4u);' not in ling
+    assert 'reg("off", uint64_t(c.experts) * 4u);' not in ling
+
+    for experts in (8, 128, 256, 512):
+        cnt_bytes = max(256, experts) * 4
+        off_bytes = max(256, experts) * 4
+        assert cnt_bytes >= 256 * 4 and off_bytes >= 256 * 4
+        assert cnt_bytes == off_bytes
+    e = 128
+    cnt_bytes = max(256, e) * 4
+    off_bytes = max(256, e) * 4
+    assert cnt_bytes == 1024 and off_bytes == 1024
+    assert 2 * (cnt_bytes - e * 4) == 1024
+    print("PASS [ling_counter_sizing]: E=128 cnt=1024 B off=1024 B (+1024 B total); "
+          "group.comp remains local_size_x=256")
+
+
+def test_ling_profile_contract(repo_root):
+    """Host-only contract checks for the opt-in P0-T1 instrumentation."""
+    with open(os.path.join(repo_root, "src", "ling.hpp"), "r", encoding="utf-8") as f:
+        src = f.read()
+    for env_name in ("ENGINE_LING_PROFILE", "ENGINE_LING_PROFILE_HIST"):
+        assert f'ling_env_enabled("{env_name}")' in src
+    assert "return lingProf_.enabled || opt_.timing;" in src
+    assert "stamps_.size() > 1" in src
+    assert "gpu_.read_ts(uint32_t(stamps_.size()))" in src
+    assert "if (stamps_.size() >= LingMaxTimestamps)" in src
+    assert "ling_submit_wait(callPos, 1u, mlaIdx, \"hidden\", 0, tokenIndex);" in src
+    assert "ling_submit_wait(chunkStart, T, mlaIdx, \"prefill_chunk\", chunk, 0);" in src
+    assert "event=decode_avg" in src and "lingProf_.decodeSamples == 255" in src
+    assert "uint64_t(lingProf_.histLayers) * c.experts * 4u" in src
+
+    required_stages = (
+        "norm", "comb_norm", "comb", "embed_copy",
+        "kda.qkv", "kda.f", "kda.g", "kda.b", "kda.conv", "kda.rec", "kda.o",
+        "mla.q_a", "mla.q_a_norm", "mla.q_b", "mla.kv_a", "mla.g_proj", "mla.prep",
+        "mla.abs_q", "mla.attn", "mla.proj_v", "mla.dense",
+        "mlp.gate_up", "mlp.down", "mlp.comb",
+        "moe.router", "moe.topk", "moe.shared", "moe.group",
+        "moe.exl3_q_g", "moe.exl3_gate", "moe.exl3_q_u", "moe.exl3_up",
+        "moe.exl3_q_d", "moe.exl3_down", "moe.combine",
+        "head.norm", "head.quant", "head.lm_head",
+    )
+    missing = [s for s in required_stages if f'ling_stamp("{s}")' not in src]
+    assert not missing, f"missing Ling profile stages: {missing}"
+    print("PASS [ling_profile_contract]: all 38 stage labels, env gates, timestamp guards, "
+          "hidden drain, histogram staging, and decode average present")
 
 
 # ---------------------------------------------------------------------------
@@ -537,6 +601,8 @@ def test_serve_py_detection(repo_root):
 def main():
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     run_memory_audit()
+    test_ling_counter_sizing(repo_root)
+    test_ling_profile_contract(repo_root)
     test_kda_golden()
     test_mla_absorbed_vs_naive()
     test_group_topk_golden()

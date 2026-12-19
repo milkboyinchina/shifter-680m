@@ -23,6 +23,50 @@ struct LingBf16GemmPush { uint64_t w, x, y; uint32_t K, rows, T; };
 struct LingExl3QuantPush { uint64_t x, suh, sel, tok, out; uint32_t K, xStride, outStride, pad; };
 struct LingExl3GemvPush { uint64_t trellis, a_rec, svh, out, sel; uint32_t K, N, expertStrideBytes, aStrideB, outStride, outColOff; };
 struct LingExl3GemmPush { uint64_t trellis, a_rec, svh, y, cnt, off, tiles; uint32_t K, N, expertStrideBytes, aStrideB, yStride, yColOff; };
+
+constexpr uint32_t LingMaxTimestamps = 2048;
+
+bool ling_env_enabled(const char *name) {
+  const char *v = std::getenv(name);
+  return v && std::strcmp(v, "1") == 0;
+}
+
+struct LingHistStats {
+  uint32_t active = 0, min = 0, max = 0, tiles = 0;
+  double median = 0.0, p90 = 0.0;
+};
+
+LingHistStats ling_hist_stats(const uint32_t *cnt, uint32_t n) {
+  LingHistStats s;
+  if (n == 0)
+    return s;
+  std::vector<uint32_t> sorted(cnt, cnt + n);
+  std::sort(sorted.begin(), sorted.end());
+  s.min = sorted.front();
+  s.max = sorted.back();
+  s.median = (double(sorted[(n - 1) / 2]) + double(sorted[n / 2])) * 0.5;
+  // Nearest-rank p90: index ceil(0.90 * n) - 1.
+  s.p90 = double(sorted[(uint64_t(n) * 9u + 9u) / 10u - 1u]);
+  for (uint32_t v : sorted) {
+    s.active += v > 0;
+    if (v > 0)
+      s.tiles += (v + 63u) / 64u;
+  }
+  return s;
+}
+
+std::string ling_stage_string(const std::map<std::string, double> &stages,
+                              double scale = 1.0) {
+  std::string out;
+  char buf[64];
+  for (const auto &[name, ms] : stages) {
+    if (!out.empty())
+      out.push_back(',');
+    std::snprintf(buf, sizeof(buf), "%s:%.3f", name.c_str(), ms * scale);
+    out += buf;
+  }
+  return out.empty() ? "none" : out;
+}
 } // namespace
 
 void Model::ling_upload_weights() {
@@ -143,6 +187,10 @@ void Model::ling_upload_weights() {
 }
 
 void Model::ling_init(const std::filesystem::path &spv) {
+  // Read the opt-in flags once per model. Histogram mode implies profiling;
+  // both unset leaves the normal Ling path without timestamps or readbacks.
+  lingProf_.hist = ling_env_enabled("ENGINE_LING_PROFILE_HIST");
+  lingProf_.enabled = ling_env_enabled("ENGINE_LING_PROFILE") || lingProf_.hist;
   const auto &c = ck_.config();
   const bool hasCoop = gpu_.info().cooperativeMatrix;
   auto mk = [&](const char *name, uint32_t push, std::vector<uint32_t> spec = {}) {
@@ -254,8 +302,10 @@ void Model::ling_init(const std::filesystem::path &spv) {
   reg("exl3_a", uint64_t(std::max<uint32_t>(M, Tmax)) * 4608u);
   reg("gu", uint64_t(M) * 2u * c.expertFf * 4u);
   reg("yd", uint64_t(M + 1u) * H * 4u);
-  reg("cnt", uint64_t(c.experts) * 4u);
-  reg("off", uint64_t(c.experts) * 4u);
+  // group.comp has 256 invocations and writes cnt[0..255]/off[0..255]
+  // unconditionally. Keep both regions at least 1 KiB even when E=128.
+  reg("cnt", std::max<uint32_t>(256u, c.experts) * 4u);
+  reg("off", std::max<uint32_t>(256u, c.experts) * 4u);
   reg("tok", uint64_t(M) * 4u);
   reg("exp", uint64_t(M) * 4u);
   reg("pos", uint64_t(M) * 4u);
@@ -269,7 +319,215 @@ void Model::ling_init(const std::filesystem::path &spv) {
   ioEmbedOff_ = (ioLogitsOff_ + uint64_t(std::max<uint32_t>(c.vocab, headN)) * 4u + 4095ull) & ~4095ull;
   io_ = gpu_.alloc_host(ioEmbedOff_ + uint64_t(Tmax) * H * 4u, "ling io");
 
+  if (lingProf_.hist) {
+    lingProf_.histLayers = 0;
+    for (uint32_t L = 0; L < c.layers; ++L)
+      lingProf_.histLayers += (L >= c.firstKDenseReplace);
+    lingProf_.histBuf = gpu_.alloc_host(uint64_t(lingProf_.histLayers) * c.experts * 4u,
+                                        "ling profile cnt");
+  }
+
   reset();
+  if (lingProf_.enabled) {
+    std::fprintf(stderr,
+                 "ling_profile: event=init enabled=1 hist=%d hist_layers=%u hist_bytes=%zu "
+                 "max_timestamps=%u\n",
+                 lingProf_.hist ? 1 : 0, lingProf_.histLayers, lingProf_.histBuf.size,
+                 LingMaxTimestamps);
+  }
+}
+
+bool Model::ling_timestamps_enabled() const {
+  return lingProf_.enabled || opt_.timing;
+}
+
+void Model::ling_reset_decode() {
+  if (!lingProf_.enabled)
+    return;
+  lingProf_.decodeToken = 0;
+  lingProf_.decodeSamples = 0;
+  lingProf_.decodeSubmits = 0;
+  lingProf_.decodeGpuMs = 0.0;
+  lingProf_.decodeHostWaitMs = 0.0;
+  lingProf_.decodeMaxGpuMs = 0.0;
+  lingProf_.decodeMaxHostWaitMs = 0.0;
+  lingProf_.decodeStages.clear();
+}
+
+void Model::ling_reset_profile() {
+  if (!ling_timestamps_enabled())
+    return;
+  stamps_.clear();
+  timing_.clear();
+  lingProf_.submitId = 0;
+  lingProf_.histLayer = 0;
+  ling_reset_decode();
+  ling_begin_call();
+}
+
+void Model::ling_begin_call() {
+  if (!ling_timestamps_enabled())
+    return;
+  stamps_.clear();
+  lingProf_.histLayer = 0;
+  lingProf_.histSubmitBegin = 0;
+  lingProf_.callSubmits = 0;
+  lingProf_.callMla = 0;
+  lingProf_.callGpuMs = 0.0;
+  lingProf_.callHostWaitMs = 0.0;
+  lingProf_.callMaxGpuMs = 0.0;
+  lingProf_.callMaxHostWaitMs = 0.0;
+  lingProf_.callStages.clear();
+  if (ling_timestamps_enabled())
+    timing_.clear();
+}
+
+void Model::ling_begin_submit() {
+  if (!ling_timestamps_enabled())
+    return;
+  stamps_.clear();
+  ling_stamp("start");
+  lingProf_.histSubmitBegin = lingProf_.histLayer;
+}
+
+void Model::ling_stamp(const char *what) {
+  if (!ling_timestamps_enabled())
+    return;
+  if (stamps_.size() >= LingMaxTimestamps)
+    throw sq::Error("Ling timestamp pool exhausted");
+  gpu_.write_ts(uint32_t(stamps_.size()));
+  stamps_.push_back(what);
+}
+
+void Model::ling_submit_wait(uint32_t pos0, uint32_t T, uint32_t mlaIdx,
+                             const char *phase, uint32_t chunk, uint32_t token) {
+  const bool profile = lingProf_.enabled;
+  const bool timestamps = ling_timestamps_enabled();
+  std::chrono::steady_clock::time_point hostStart;
+  if (profile)
+    hostStart = std::chrono::steady_clock::now();
+  gpu_.submit_wait();
+  double hostWaitMs = 0.0;
+  if (profile)
+    hostWaitMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - hostStart).count();
+
+  std::map<std::string, double> submitStages;
+  double gpuMs = 0.0;
+  if (timestamps && stamps_.size() > 1) {
+    auto ts = gpu_.read_ts(uint32_t(stamps_.size()));
+    gpuMs = ts.back() / 1e6;
+    for (std::size_t k = 1; k < stamps_.size(); ++k) {
+      const double stageMs = (ts[k] - ts[k - 1]) / 1e6;
+      submitStages[stamps_[k]] += stageMs;
+      timing_[stamps_[k]] += stageMs;
+      if (profile)
+        lingProf_.callStages[stamps_[k]] += stageMs;
+    }
+    timing_["total"] += gpuMs;
+  }
+  if (timestamps)
+    stamps_.clear();
+  if (!profile)
+    return;
+
+  const uint64_t submitId = ++lingProf_.submitId;
+  ++lingProf_.callSubmits;
+  lingProf_.callMla = mlaIdx;
+  lingProf_.callGpuMs += gpuMs;
+  lingProf_.callHostWaitMs += hostWaitMs;
+  lingProf_.callMaxGpuMs = std::max(lingProf_.callMaxGpuMs, gpuMs);
+  lingProf_.callMaxHostWaitMs = std::max(lingProf_.callMaxHostWaitMs, hostWaitMs);
+
+  if (lingProf_.hist && lingProf_.histLayer > lingProf_.histSubmitBegin) {
+    const auto *base = static_cast<const uint32_t *>(lingProf_.histBuf.map);
+    for (uint32_t slot = lingProf_.histSubmitBegin; slot < lingProf_.histLayer; ++slot) {
+      const auto s = ling_hist_stats(base + size_t(slot) * ck_.config().experts,
+                                    ck_.config().experts);
+      std::fprintf(stderr,
+                   "ling_profile: event=hist phase=%s chunk=%u token=%u submit_id=%llu "
+                   "pos0=%u T=%u layer=%u active=%u min=%u median=%.1f p90=%.1f "
+                   "max=%u tiles=%u\n",
+                   phase, chunk, token, (unsigned long long)submitId, pos0, T,
+                   slot + ck_.config().firstKDenseReplace, s.active, s.min, s.median,
+                   s.p90, s.max, s.tiles);
+    }
+  }
+
+  // Keep decode stderr compact: retain every prefill submit and decode
+  // submits at the same tokens that emit a call snapshot. Other decode
+  // submits are still included in the 1..255 aggregate and its maxima.
+  const bool decodeSnapshot = token != 0u &&
+      (token == 1u || token == 64u || token == 128u || token == 192u || token == 255u);
+  if (T > 1u || decodeSnapshot) {
+    std::fprintf(stderr,
+                 "ling_profile: event=submit phase=%s chunk=%u token=%u submit_id=%llu "
+                 "pos0=%u T=%u mla=%u gpu_ms=%.3f host_wait_ms=%.3f "
+                 "max_submit_ms=%.3f max_host_wait_ms=%.3f\n",
+                 phase, chunk, token, (unsigned long long)submitId, pos0, T, mlaIdx,
+                 gpuMs, hostWaitMs, lingProf_.callMaxGpuMs, lingProf_.callMaxHostWaitMs);
+  }
+}
+
+void Model::ling_emit_call(const char *phase, uint32_t pos0, uint32_t T,
+                           uint32_t chunk, uint32_t token) {
+  if (!lingProf_.enabled)
+    return;
+  double stageSum = 0.0;
+  for (const auto &[name, ms] : lingProf_.callStages) {
+    (void)name;
+    stageSum += ms;
+  }
+  const double residual = lingProf_.callGpuMs - stageSum;
+  std::fprintf(stderr,
+               "ling_profile: event=summary phase=%s chunk=%u token=%u pos0=%u T=%u "
+               "submits=%u mla=%u gpu_ms=%.3f host_wait_ms=%.3f max_submit_ms=%.3f "
+               "max_host_wait_ms=%.3f stage_sum_ms=%.3f residual_ms=%.3f stages=%s\n",
+               phase, chunk, token, pos0, T, lingProf_.callSubmits, lingProf_.callMla,
+               lingProf_.callGpuMs, lingProf_.callHostWaitMs, lingProf_.callMaxGpuMs,
+               lingProf_.callMaxHostWaitMs, stageSum, residual,
+               ling_stage_string(lingProf_.callStages).c_str());
+}
+
+void Model::ling_accumulate_decode() {
+  if (!lingProf_.enabled)
+    return;
+  ++lingProf_.decodeToken;
+  if (lingProf_.decodeSamples >= 255)
+    return;
+  ++lingProf_.decodeSamples;
+  lingProf_.decodeSubmits += lingProf_.callSubmits;
+  lingProf_.decodeGpuMs += lingProf_.callGpuMs;
+  lingProf_.decodeHostWaitMs += lingProf_.callHostWaitMs;
+  lingProf_.decodeMaxGpuMs = std::max(lingProf_.decodeMaxGpuMs, lingProf_.callMaxGpuMs);
+  lingProf_.decodeMaxHostWaitMs =
+      std::max(lingProf_.decodeMaxHostWaitMs, lingProf_.callMaxHostWaitMs);
+  for (const auto &[name, ms] : lingProf_.callStages)
+    lingProf_.decodeStages[name] += ms;
+  if (lingProf_.decodeSamples == 255)
+    ling_emit_decode_average();
+}
+
+void Model::ling_emit_decode_average() {
+  if (!lingProf_.enabled || lingProf_.decodeSamples == 0)
+    return;
+  const double scale = 1.0 / double(lingProf_.decodeSamples);
+  double stageSum = 0.0;
+  for (const auto &[name, ms] : lingProf_.decodeStages) {
+    (void)name;
+    stageSum += ms;
+  }
+  const double avgGpu = lingProf_.decodeGpuMs * scale;
+  const double avgHost = lingProf_.decodeHostWaitMs * scale;
+  const double avgStageSum = stageSum * scale;
+  std::fprintf(stderr,
+               "ling_profile: event=decode_avg first_token=1 last_token=%u count=%u "
+               "submits=%u avg_gpu_ms=%.3f avg_host_wait_ms=%.3f max_submit_ms=%.3f "
+               "max_host_wait_ms=%.3f stage_sum_ms=%.3f residual_ms=%.3f stages=%s\n",
+               lingProf_.decodeSamples, lingProf_.decodeSamples, lingProf_.decodeSubmits,
+               avgGpu, avgHost, lingProf_.decodeMaxGpuMs, lingProf_.decodeMaxHostWaitMs,
+               avgStageSum, avgGpu - avgStageSum,
+               ling_stage_string(lingProf_.decodeStages, scale).c_str());
 }
 
 void Model::ling_linear_i8(const std::string &wname, uint64_t inAddr, uint32_t T,
@@ -317,6 +575,7 @@ void Model::ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, u
   NormPush n1{R("x"), addr(p + "input_norm"), R("xn"), 0, H, 0u, c.eps};
   gpu_.dispatch(pipe_.at("rmsnorm"), n1, T);
   gpu_.barrier();
+  ling_stamp("norm");
 
   // 2. KDA or MLA
   if (!c.fullAttention[L]) {
@@ -326,9 +585,13 @@ void Model::ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, u
     const uint64_t ringAddr = sAddr + uint64_t(c.heads) * 128u * 128u * 4u;
 
     ling_linear_i8(p + "kda.qkv", R("xn"), T, R("qkv"));
+    ling_stamp("kda.qkv");
     ling_linear_i8(p + "kda.f", R("xn"), T, R("kda_f"));
+    ling_stamp("kda.f");
     ling_linear_i8(p + "kda.g", R("xn"), T, R("kda_g"));
+    ling_stamp("kda.g");
     ling_linear_bf16(p + "kda.b", R("xn"), T, R("kda_b"));
+    ling_stamp("kda.b");
 
     if (T == 1u) {
       ConvPush cp{R("qkv"), addr(p + "kda.conv"), ringAddr, R("conv"), C, c.heads, c.headDim, c.eps};
@@ -339,6 +602,7 @@ void Model::ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, u
       gpu_.dispatch(pipe_.at("gdn_conv_b"), cp, 3u * c.heads);
     }
     gpu_.barrier();
+    ling_stamp("kda.conv");
 
     LingKdaRecPush rp{R("conv"), R("kda_f"), R("kda_b"), addr(p + "kda.a_log"),
                       addr(p + "kda.dt_bias"), sAddr, sAddr, R("attn_o"),
@@ -347,62 +611,82 @@ void Model::ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, u
                       c.eps, c.kdaLowerBound};
     gpu_.dispatch(pipe_.at("ling_kda_rec"), rp, c.heads);
     gpu_.barrier();
+    ling_stamp("kda.rec");
 
     ling_linear_i8(p + "kda.o", R("attn_o"), T, R("tmp"));
+    ling_stamp("kda.o");
   } else {
     const uint64_t kvSlice = kv_.address + uint64_t(mlaIdx) * opt_.capacity * kvElemBytes_;
     ling_linear_i8(p + "mla.q_a", R("xn"), T, R("qa"));
+    ling_stamp("mla.q_a");
     NormPush qn{R("qa"), addr(p + "mla.q_a_norm"), R("qan"), 0, c.qLoraRank, 0u, c.eps};
     gpu_.dispatch(pipe_.at("rmsnorm"), qn, T);
     gpu_.barrier();
+    ling_stamp("mla.q_a_norm");
 
     ling_linear_i8(p + "mla.q_b", R("qan"), T, R("qb"));
+    ling_stamp("mla.q_b");
     ling_linear_i8(p + "mla.kv_a", R("xn"), T, R("kva"));
-    if (c.mlaHeadGate) ling_linear_bf16(p + "mla.g_proj", R("xn"), T, R("mgate"));
+    ling_stamp("mla.kv_a");
+    if (c.mlaHeadGate) {
+      ling_linear_bf16(p + "mla.g_proj", R("xn"), T, R("mgate"));
+      ling_stamp("mla.g_proj");
+    }
 
     LingMlaPrepPush pp{R("qb"), R("kva"), addr(p + "mla.kv_a_norm"), kvSlice,
                        c.heads, c.qkNopeHeadDim, c.qkRopeHeadDim, c.kvLoraRank,
                        640u, pos0, c.eps, c.ropeTheta};
     gpu_.dispatch(pipe_.at("ling_mla_prep"), pp, T, c.heads + 1u);
     gpu_.barrier();
+    ling_stamp("mla.prep");
 
     LingMlaProjPush absP{R("qb"), addr(p + "mla.w_uk_t"), 0, R("qabs"),
                          c.heads, c.qkNopeHeadDim, c.qkRopeHeadDim, c.kvLoraRank, c.vHeadDim, 0u};
     gpu_.dispatch(pipe_.at("ling_mla_abs_q"), absP, c.heads * ((c.kvLoraRank >> 5u) + 1u), T);
     gpu_.barrier();
+    ling_stamp("mla.abs_q");
 
     const float smScale = 1.0f / std::sqrt(float(c.qkNopeHeadDim + c.qkRopeHeadDim));
     LingMlaAttnPush ap{R("qabs"), kvSlice, R("olat"), c.heads, c.kvLoraRank, c.qkRopeHeadDim, pos0, smScale};
     gpu_.dispatch(pipe_.at("ling_mla_attn"), ap, c.heads, T);
     gpu_.barrier();
+    ling_stamp("mla.attn");
 
     LingMlaProjPush vP{R("olat"), addr(p + "mla.w_uv"), c.mlaHeadGate ? R("mgate") : 0, R("attn_o"),
                        c.heads, c.qkNopeHeadDim, c.qkRopeHeadDim, c.kvLoraRank, c.vHeadDim, c.heads};
     gpu_.dispatch(pipe_.at("ling_mla_proj_v"), vP, c.heads * (c.vHeadDim >> 5u), T);
     gpu_.barrier();
+    ling_stamp("mla.proj_v");
 
     ling_linear_i8(p + "mla.dense", R("attn_o"), T, R("tmp"));
+    ling_stamp("mla.dense");
   }
 
   // 3. Residual add + post-attention RMSNorm (offset = 0)
   CombineNormPush cn{R("x"), R("tmp"), addr(p + "post_attn_norm"), R("xn"), H, 0u, c.eps};
   gpu_.dispatch(pipe_.at("combine_norm"), cn, T);
   gpu_.barrier();
+  ling_stamp("comb_norm");
 
   // 4. MLP: Dense (L < firstKDenseReplace) or MoE (L >= firstKDenseReplace)
   if (L < c.firstKDenseReplace) {
     ling_linear_i8(p + "mlp.gate_up", R("xn"), T, R("dense_gu"));
+    ling_stamp("mlp.gate_up");
     ling_linear_i8(p + "mlp.down", R("dense_gu"), T, R("tmp"), true);
+    ling_stamp("mlp.down");
     CombinePush addOnly{R("x"), R("tmp"), 0, T * H, 0u};
     gpu_.dispatch(pipe_.at("combine"), addOnly, (T * H + 255u) / 256u);
     gpu_.barrier();
+    ling_stamp("mlp.comb");
   } else {
     // Router + group-limited sigmoid top-K
     ling_linear_bf16(p + "moe.router", R("xn"), T, R("rlog"));
+    ling_stamp("moe.router");
     LingTopkPush tk{R("rlog"), addr(p + "moe.expert_bias"), R("sel"), R("wts"),
                     c.experts, c.topK, c.nGroup, c.topkGroup, c.routeScale};
     gpu_.dispatch(pipe_.at("ling_topk"), tk, T);
     gpu_.barrier();
+    ling_stamp("moe.topk");
 
     // Shared expert (for T == 1, place directly in yd[topK] so combine.comp adds routed + shared in one pass)
     if (c.numSharedExperts > 0u) {
@@ -410,6 +694,7 @@ void Model::ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, u
       const uint64_t shDst = (T == 1u) ? (R("yd") + uint64_t(c.topK) * H * 4u) : R("ys");
       ling_linear_i8(p + "moe.shared.down", R("sh_gu"), T, shDst, true);
     }
+    ling_stamp("moe.shared");
 
     // Routed EXL3 experts
     const auto &wg = ck_.weight(p + "moe.experts.0.gate");
@@ -424,31 +709,38 @@ void Model::ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, u
       LingExl3QuantPush qg{R("xn"), addr(wg.suh), R("sel"), 0, R("exl3_a"), H, 0, 4608u, 0};
       gpu_.dispatch(pipe_.at("exl3_quant_1536_r1"), qg, c.topK);
       gpu_.barrier();
+      ling_stamp("moe.exl3_q_g");
       LingExl3GemvPush gg{addr(wg.core), R("exl3_a"), addr(wg.svh), R("gu"), R("sel"),
                           H, F, guStrideB, 4608u, 2u * F, 0u};
       gpu_.dispatch(pipe_.at("exl3_gemv_" + std::to_string(wg.exl3Bits)), gg, F / 128u, c.topK);
       gpu_.barrier();
+      ling_stamp("moe.exl3_gate");
 
       LingExl3QuantPush qu{R("xn"), addr(wu.suh), R("sel"), 0, R("exl3_a"), H, 0, 4608u, 0};
       gpu_.dispatch(pipe_.at("exl3_quant_1536_r1"), qu, c.topK);
       gpu_.barrier();
+      ling_stamp("moe.exl3_q_u");
       LingExl3GemvPush guP{addr(wu.core), R("exl3_a"), addr(wu.svh), R("gu"), R("sel"),
                            H, F, guStrideB, 4608u, 2u * F, F};
       gpu_.dispatch(pipe_.at("exl3_gemv_" + std::to_string(wu.exl3Bits)), guP, F / 128u, c.topK);
       gpu_.barrier();
+      ling_stamp("moe.exl3_up");
 
       LingExl3QuantPush qd{R("gu"), addr(wd.suh), R("sel"), 0, R("exl3_a"), F, 2u * F, 4608u, 0};
       gpu_.dispatch(pipe_.at("exl3_quant_swiglu_512_r1"), qd, c.topK);
       gpu_.barrier();
+      ling_stamp("moe.exl3_q_d");
       LingExl3GemvPush gd{addr(wd.core), R("exl3_a"), addr(wd.svh), R("yd"), R("sel"),
                           F, H, dnStrideB, 4608u, H, 0u};
       gpu_.dispatch(pipe_.at("exl3_gemv_" + std::to_string(wd.exl3Bits)), gd, H / 128u, c.topK);
       gpu_.barrier();
+      ling_stamp("moe.exl3_down");
 
       // combine.comp sums k = 0..topK (routed slots 0..topK-1 + shared slot topK with wts[topK]=1.0)
       CombinePush cb{R("x"), R("yd"), R("wts"), H, c.topK};
       gpu_.dispatch(pipe_.at("combine"), cb, (H + 255u) / 256u);
       gpu_.barrier();
+      ling_stamp("moe.combine");
     } else {
       // Prefill: bucket tokens by expert via group.comp + exl3_gemm_rdna2 indirect dispatch
       const uint32_t M = T * c.topK;
@@ -456,34 +748,50 @@ void Model::ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, u
                    T, c.topK, c.experts, F / 128u, H / 128u, 64u};
       gpu_.dispatch(pipe_.at("group"), gp, 1u);
       gpu_.barrier();
+      if (lingProf_.hist) {
+        const uint32_t slot = lingProf_.histLayer++;
+        if (slot >= lingProf_.histLayers)
+          throw sq::Error("Ling histogram layer overflow");
+        gpu_.copy(scratch_, off_["cnt"], lingProf_.histBuf,
+                  uint64_t(slot) * c.experts * 4u, uint64_t(c.experts) * 4u);
+        gpu_.host_barrier();
+      }
+      ling_stamp("moe.group");
 
       LingExl3QuantPush qg{R("xn"), addr(wg.suh), R("exp"), R("tok"), R("exl3_a"), H, H, 4608u, 0};
       gpu_.dispatch(pipe_.at("exl3_quant_1536_r0"), qg, M);
       gpu_.barrier();
+      ling_stamp("moe.exl3_q_g");
       LingExl3GemmPush gg{addr(wg.core), R("exl3_a"), addr(wg.svh), R("gu"), R("cnt"), R("off"), R("tiles"),
                           H, F, guStrideB, 4608u, 2u * F, 0u};
       gpu_.dispatch_indirect(pipe_.at("exl3_gemm_" + std::to_string(wg.exl3Bits)), gg, scratch_, off_["ind"]);
       gpu_.barrier();
+      ling_stamp("moe.exl3_gate");
 
       LingExl3QuantPush qu{R("xn"), addr(wu.suh), R("exp"), R("tok"), R("exl3_a"), H, H, 4608u, 0};
       gpu_.dispatch(pipe_.at("exl3_quant_1536_r0"), qu, M);
       gpu_.barrier();
+      ling_stamp("moe.exl3_q_u");
       LingExl3GemmPush guP{addr(wu.core), R("exl3_a"), addr(wu.svh), R("gu"), R("cnt"), R("off"), R("tiles"),
                            H, F, guStrideB, 4608u, 2u * F, F};
       gpu_.dispatch_indirect(pipe_.at("exl3_gemm_" + std::to_string(wu.exl3Bits)), guP, scratch_, off_["ind"]);
       gpu_.barrier();
+      ling_stamp("moe.exl3_up");
 
       LingExl3QuantPush qd{R("gu"), addr(wd.suh), R("exp"), 0, R("exl3_a"), F, 2u * F, 4608u, 0};
       gpu_.dispatch(pipe_.at("exl3_quant_swiglu_512_r0"), qd, M);
       gpu_.barrier();
+      ling_stamp("moe.exl3_q_d");
       LingExl3GemmPush gd{addr(wd.core), R("exl3_a"), addr(wd.svh), R("yd"), R("cnt"), R("off"), R("tiles"),
                           F, H, dnStrideB, 4608u, H, 0u};
       gpu_.dispatch_indirect(pipe_.at("exl3_gemm_" + std::to_string(wd.exl3Bits)), gd, scratch_, off_["ind"] + 12u);
       gpu_.barrier();
+      ling_stamp("moe.exl3_down");
 
       CombineMoePush cm{R("x"), R("yd"), R("ys"), R("wts"), R("pos"), H, c.topK};
       gpu_.dispatch(pipe_.at("combine_moe"), cm, (H + 255u) / 256u, T);
       gpu_.barrier();
+      ling_stamp("moe.combine");
     }
   }
 }
@@ -496,29 +804,37 @@ void Model::ling_head(uint64_t xLastAddr) {
   NormPush fn{xLastAddr, addr("text.norm"), R("xn"), 0, c.hidden, 0u, c.eps};
   gpu_.dispatch(pipe_.at("rmsnorm"), fn, 1u);
   gpu_.barrier();
+  ling_stamp("head.norm");
 
   LingExl3QuantPush qh{R("xn"), addr(hw.suh), 0, 0, R("exl3_a"), c.hidden, 0, 4608u, 0};
   gpu_.dispatch(pipe_.at("exl3_quant_1536_r1"), qh, 1u);
   gpu_.barrier();
+  ling_stamp("head.quant");
 
   const uint32_t headN = uint32_t(hw.n);
   LingExl3GemvPush gh{addr(hw.core), R("exl3_a"), addr(hw.svh), io_.address + ioLogitsOff_, 0,
                       c.hidden, headN, 0u, 4608u, c.vocab, 0u};
   gpu_.dispatch(pipe_.at("exl3_gemv_" + std::to_string(hw.exl3Bits)), gh, headN / 128u, 1u);
   gpu_.barrier();
+  ling_stamp("head.lm_head");
 }
 
 std::vector<float> Model::ling_step(uint32_t token, int stopAfter) {
   const auto &c = ck_.config();
   if (pos_ >= opt_.capacity) throw sq::Error("context capacity exhausted");
   const uint32_t H = c.hidden;
+  const uint32_t tokenIndex = lingProf_.decodeToken + 1u;
+  const uint32_t callPos = pos_;
+  ling_begin_call();
 
   float *embDst = reinterpret_cast<float *>(static_cast<uint8_t *>(io_.map) + ioEmbedOff_);
   embed_token(token, embDst);
 
   gpu_.begin();
+  ling_begin_submit();
   gpu_.copy(io_, ioEmbedOff_, scratch_, off_["x"], uint64_t(H) * 4u);
   gpu_.barrier();
+  ling_stamp("embed_copy");
 
   uint32_t kdaIdx = 0, mlaIdx = 0;
   for (uint32_t L = 0; L < c.layers; ++L) {
@@ -529,7 +845,9 @@ std::vector<float> Model::ling_step(uint32_t token, int stopAfter) {
 
   if (stopAfter >= 0) {
     gpu_.copy(scratch_, off_["x"], io_, 0, uint64_t(H) * 4u);
-    gpu_.submit_wait();
+    ling_stamp("comb");
+    ling_submit_wait(callPos, 1u, mlaIdx, "hidden", 0, tokenIndex);
+    ling_emit_call("hidden", callPos, 1u, 0, tokenIndex);
     pos_++;
     std::vector<float> out(H);
     std::memcpy(out.data(), io_.map, uint64_t(H) * 4u);
@@ -537,8 +855,15 @@ std::vector<float> Model::ling_step(uint32_t token, int stopAfter) {
   }
 
   ling_head(scratch_.address + off_["x"]);
-  gpu_.submit_wait();
-  pos_++;
+  ling_submit_wait(callPos, 1u, mlaIdx, "decode", 0, tokenIndex);
+  ++pos_;
+  if (lingProf_.enabled) {
+    if (tokenIndex == 1u || (tokenIndex <= 255u && tokenIndex % 64u == 0u) ||
+        tokenIndex == 255u) {
+      ling_emit_call("decode", callPos, 1u, 0, tokenIndex);
+    }
+    ling_accumulate_decode();
+  }
   lastLogits_.resize(c.vocab);
   std::memcpy(lastLogits_.data(), static_cast<const uint8_t *>(io_.map) + ioLogitsOff_,
               uint64_t(c.vocab) * 4u);
@@ -551,8 +876,10 @@ void Model::ling_prefill(const std::vector<uint32_t> &ids) {
   if (pos_ + ids.size() > opt_.capacity) throw sq::Error("context capacity exhausted");
   const uint32_t H = c.hidden;
   const uint32_t total = uint32_t(ids.size());
+  ling_reset_decode();
 
-  for (uint32_t done = 0; done < total;) {
+  uint32_t chunk = 0;
+  for (uint32_t done = 0; done < total; ++chunk) {
     // Keep per-submit GPU duration well below the 2 s AMDGPU TDR watchdog as MLA KV grows.
     uint32_t maxT = opt_.chunk;
     if (pos_ >= 65536u) maxT = std::min<uint32_t>(maxT, 32u);
@@ -560,13 +887,17 @@ void Model::ling_prefill(const std::vector<uint32_t> &ids) {
     else if (pos_ >= 4096u) maxT = std::min<uint32_t>(maxT, 128u);
     else if (pos_ >= 1536u) maxT = std::min<uint32_t>(maxT, 256u);
     const uint32_t T = std::min<uint32_t>(maxT, total - done);
+    const uint32_t chunkStart = pos_;
+    ling_begin_call();
     float *embDst = reinterpret_cast<float *>(static_cast<uint8_t *>(io_.map) + ioEmbedOff_);
     for (uint32_t t = 0; t < T; ++t)
       embed_token(ids[done + t], embDst + size_t(t) * H);
 
     gpu_.begin();
+    ling_begin_submit();
     gpu_.copy(io_, ioEmbedOff_, scratch_, off_["x"], uint64_t(T) * H * 4u);
     gpu_.barrier();
+    ling_stamp("embed_copy");
 
     uint32_t kdaIdx = 0, mlaIdx = 0;
     for (uint32_t L = 0; L < c.layers; ++L) {
@@ -574,8 +905,9 @@ void Model::ling_prefill(const std::vector<uint32_t> &ids) {
       if (c.fullAttention[L]) {
         mlaIdx++;
         if (L + 1u < c.layers) {
-          gpu_.submit_wait();
+          ling_submit_wait(chunkStart, T, mlaIdx, "prefill_chunk", chunk, 0);
           gpu_.begin();
+          ling_begin_submit();
         }
       } else {
         kdaIdx++;
@@ -584,7 +916,8 @@ void Model::ling_prefill(const std::vector<uint32_t> &ids) {
     if (done + T == total) {
       ling_head(scratch_.address + off_["x"] + uint64_t(T - 1u) * H * 4u);
     }
-    gpu_.submit_wait();
+    ling_submit_wait(chunkStart, T, mlaIdx, "prefill_chunk", chunk, 0);
+    ling_emit_call("prefill_chunk", chunkStart, T, chunk, 0);
     pos_ += T;
     done += T;
     emit_prefill_progress(0, total, total, done, total);

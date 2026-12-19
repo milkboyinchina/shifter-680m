@@ -1,6 +1,7 @@
 #include "model.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -275,6 +276,7 @@ Model::~Model() {
   gpu_.free(state_);
   gpu_.free(kv_);
   gpu_.free(io_);
+  gpu_.free(lingProf_.histBuf);
   gpu_.free(batch_);
   gpu_.free(mtpShortlist_);
   gpu_.free(mtpHeadCore_);
@@ -530,6 +532,8 @@ void Model::reset() {
     qwen4_reset();
     return;
   }
+  if (isLing_)
+    ling_reset_profile();
   pos_ = 0;
   lastLogits_.clear();
   gpu_.fill_zero(state_);

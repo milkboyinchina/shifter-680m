@@ -251,6 +251,18 @@ private:
   void ling_head(uint64_t xLastAddr);
   std::vector<float> ling_step(uint32_t token, int stopAfter);
   void ling_prefill(const std::vector<uint32_t> &ids);
+  bool ling_timestamps_enabled() const;
+  void ling_reset_decode();
+  void ling_reset_profile();
+  void ling_begin_call();
+  void ling_begin_submit();
+  void ling_submit_wait(uint32_t pos0, uint32_t T, uint32_t mlaIdx,
+                        const char *phase, uint32_t chunk, uint32_t token);
+  void ling_emit_call(const char *phase, uint32_t pos0, uint32_t T,
+                      uint32_t chunk, uint32_t token);
+  void ling_accumulate_decode();
+  void ling_emit_decode_average();
+  void ling_stamp(const char *what);
   void U32Set(uint32_t expert);
   const vk::Pipeline &sq_pipe(const sq::Weight &w);
   const vk::Pipeline &quant_pipe(uint32_t K, bool swiglu = false, bool inFp16 = false);
@@ -311,6 +323,31 @@ private:
   uint32_t pos_ = 0;
   std::vector<std::string> stamps_;
   std::map<std::string, double> timing_;
+  struct LingProfile {
+    bool enabled = false;
+    bool hist = false;
+    vk::Buffer histBuf;
+    uint32_t histLayers = 0;
+    uint32_t histLayer = 0;
+    uint32_t histSubmitBegin = 0;
+    uint64_t submitId = 0;
+    uint32_t callSubmits = 0;
+    uint32_t callMla = 0;
+    double callGpuMs = 0.0;
+    double callHostWaitMs = 0.0;
+    double callMaxGpuMs = 0.0;
+    double callMaxHostWaitMs = 0.0;
+    std::map<std::string, double> callStages;
+    uint32_t decodeToken = 0;
+    uint32_t decodeSamples = 0;
+    uint32_t decodeSubmits = 0;
+    double decodeGpuMs = 0.0;
+    double decodeHostWaitMs = 0.0;
+    double decodeMaxGpuMs = 0.0;
+    double decodeMaxHostWaitMs = 0.0;
+    std::map<std::string, double> decodeStages;
+  };
+  LingProfile lingProf_;
   std::vector<float> trace_;
   std::vector<float> lastLogits_;
   void emit_prefill_progress(uint32_t chunkStart, uint32_t chunkLen, uint32_t total,
