@@ -7,15 +7,18 @@ for prefill, attention, EXL3 GEMM, and the ViT vision path, gated behind
 `cooperativeMatrix == false` so the upstream RDNA3/WMMA code paths are left untouched.
 
 All credit for the engine, the quantization formats, and the RDNA3/WMMA implementation goes
-upstream. Upstream's 780M README is preserved verbatim as
-**[`README.upstream-780m.md`](README.upstream-780m.md)** (refreshed 2026-12-16 from
-`upstream/master @ 33bc2bd`; its text still says `gfx1033` where it means the 680M — Rembrandt
-is `gfx1035`, and `gfx1033` is Van Gogh), and the full RDNA2 port — Wave32
+upstream. Upstream's 780M README is preserved as
+**[`README.upstream-780m.md`](README.upstream-780m.md)** (from `upstream/master @ 33bc2bd`,
+2026-12-16; upstream has since advanced to `61a7e16` with 32 Python-serving/docs commits and no
+`src/` or shader changes; its text still says `gfx1033` where it means the 680M — Rembrandt is
+`gfx1035`, and `gfx1033` is Van Gogh), and the full RDNA2 port — Wave32
 prefill GEMMs, FlashAttention, MTP verify and ViT vision — was **merged upstream as
 [PR #29](https://github.com/busterwood/shifter-780m/pull/29)** on 2026-12-16 (merge commit
 `f40b67d`; it supersedes the earlier, narrower PR #11, which is closed). Upstream
-`busterwood/shifter-780m:master` now carries the 680M path; this fork keeps the 680M-specific
-docs, performance notes and results that were deliberately excluded from the PR.
+`busterwood/shifter-780m:master` carries the 680M path plus later serving/docs work; this fork
+`master` (published `85c15f0` 2026-12-20; local docs commit(s) on top) keeps the 680M-specific
+docs, performance notes, model-expansion work (Inkling-2-Mini and Ling-3.0-tiny EXL3) and
+results that were deliberately excluded from the PR.
 
 - **Architecture (what this fork adds):** [`docs/shifter-680m-architecture.md`](docs/shifter-680m-architecture.md)
 - **Performance (measured 680M numbers):** [`docs/shifter-680m-performance.md`](docs/shifter-680m-performance.md)

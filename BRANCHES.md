@@ -9,10 +9,12 @@ The fork is **not** a GitHub network fork (no `parent`), so PRs to upstream were
 across the whole upstream repository, which is why the port PR was **#29**, not #2.
 
 **2026-12-16 headline: the RDNA2 port is merged upstream.** PR #29 was merged by
-`@busterwood` as `f40b67d`, in the same batch as 13 other contributor PRs. The fork has since
-merged the upstream engine plus its model-expansion work into its own `master`, published at
-**`85c15f0`**; upstream `master` has meanwhile advanced to **`61a7e16`**. See §3 for the current
-relationship.
+`@busterwood` as `f40b67d`, in the same batch as **14 other contributor PRs** (plus the #33 docs
+commit `33bc2bd`). The fork has since merged the upstream engine plus its model-expansion work
+(Inkling-2-Mini, Ling-3.0-tiny, Ling DFlash/perf) into its own `master`, published at
+**`85c15f0`** (2026-12-20); local `master` has unpushed docs commit(s) on top. Upstream `master`
+has meanwhile advanced to **`61a7e16`** (32 commits, Python-serving/docs only; 0 `src/`/shader
+changes). See §3 for the current relationship.
 
 ---
 
@@ -54,8 +56,9 @@ remains fork-only on purpose.
 
 ### The 2026-12-16 merge batch (was: conflict watch)
 
-The 2026-12-15 conflict table is now history. **All 14 candidate PRs merged in one maintainer
-batch, 11:08–11:29 UTC**, so there is nothing left to adopt one at a time:
+The 2026-12-15 conflict table is now history. **All 14 other contributor PRs plus #29 merged in
+one maintainer batch (git merge commits 11:03:52–11:26:03 UTC)**, so there is nothing left to
+adopt one at a time:
 
 | PR | State | PR | State |
 |---|---|---|---|
@@ -67,7 +70,14 @@ batch, 11:08–11:29 UTC**, so there is nothing left to adopt one at a time:
 | #20 `fix-tool-string-args` | **MERGED** | #30 `fix/qwen4-qsa-topk` | **MERGED** |
 | #22 `perf-mtp-verify` | **MERGED** | #31 `perf/exl3-load-speed` | **MERGED** |
 | #23 `serve-sessions` | **MERGED** | #32 `vision-layer-submissions` | **CLOSED** unmerged |
-| #35 `fix/pin-tokenizers-lt-1` (uv) | **OPEN** | | |
+| #35 `fix/pin-tokenizers-lt-1` (uv) | **MERGED** `877746f` (2026-12-17) | | |
+
+**After the batch:** upstream advanced 32 commits to **`61a7e16`** (2026-12-20):
+#35 (uv) `877746f`, #36 (`serve.py` → `shifter_serve/` package) `1ec41e0`, #37/#38 tokenizer/docs,
+#40 `max_tokens` `e2f56d2`, #41 `94c6db4`, #42 `20561e2`/`61a7e16`. **No `src/` or shader
+changes** in that range; conflicts with local `master` are only `README.md` and `serve.py`
+(`P1-T6` assessment: `results/20261220-p1t6-upstream-drift-assessment.md`). Deferred by
+`D5 = (a)` to a separate follow-up plan.
 
 What this means for the 680M:
 
@@ -97,7 +107,7 @@ Default branch: **`master`**.
 
 | Branch | Tip | Status |
 |---|---|---|
-| `master` | `85c15f0` | published, **current fork default** (in sync with `origin/master`) |
+| `master` | `85c15f0` | published, **current fork default** (`origin/master @ 85c15f0`); local clone has unpushed docs commit(s) on top |
 | `dev` | `ee9cf2b` | published, 107 commits behind `master` |
 | `680m-upstream-pr` | `95f62bc` | published, **merged PR #29 head** (code only) |
 | `680m-vision-rdna2` | `d98afb1` | published, ancestor of `master` |
@@ -151,7 +161,7 @@ chain below is still linear up to the docs tail; the newer branches are listed i
 
 | Branch | Tip | Tracks | Ahead of `27a9eda` | Behind `origin/master` | Purpose / state |
 |---|---|---|---:|---:|---|
-| `master` | `85c15f0` | `origin/master` | 122 | — | Default branch; fork front door + RDNA2 port + upstream engine + model expansion. |
+| `master` | `85c15f0` (published; local + docs commits) | `origin/master` | 122 published | — | Default branch; fork front door + RDNA2 port + upstream engine + model expansion. |
 | `dev` | `ee9cf2b` | `origin/dev` | 15 | 107 | Older integration copy; the user guide's clone step still points here. Fast-forward to `master` only when asked. |
 | `680m-upstream-pr` | `95f62bc` | `origin/680m-upstream-pr` | 9 | 113 | **Merged PR #29 head.** Code only, branched from `27a9eda`; never put fork docs on it. Now redundant with upstream `master`; keep for history. |
 | `680m-vision-rdna2` | `d98afb1` | `origin/680m-vision-rdna2` | 10 | 112 | Historical: vision + user guide. Content is in `master`; reference only. |
@@ -162,19 +172,22 @@ chain below is still linear up to the docs tail; the newer branches are listed i
 | `model-expand/inkling2` | `f5fdff5` | — (**local only**) | 66 | 56 | Inkling-2-Mini EXL3 (32K cap). Merged into `master` 2026-12-20. |
 | `model-expand/ling-dflash` | `fdf8826` | — (**local only**) | 71 | 51 | Ling DFlash speculative decoding; **parked** (`K=0` fastest). Merged into `master` 2026-12-20. |
 | `model-expand/ling-perf` | `134b917` | — (**local only**) | 73 | 49 | Ling perf (shared-KV MLA + native 4-bit EXL3 dense). Merged into `master` 2026-12-20; checked out in `.worktrees/shifter-680m-ling`. |
-| `sync/upstream-2026-12-16` | `5a9f638` | — (**local only**) | 64 | 58 | `upstream/master @ 33bc2bd` + one docs commit (27 files, docs-only diff). **Now an ancestor of `master`** through the model-expansion branches; 1 ahead / 32 behind current `upstream/master @ 61a7e16`. |
+| `sync/upstream-2026-12-16` | `5a9f638` | — (**local only**) | 64 | 58 | `upstream/master @ 33bc2bd` + one docs commit (27 files, docs-only diff). **Now an ancestor of `master`** through the model-expansion branches; not a separate deploy candidate. |
 
 "Ahead of `27a9eda`" = `git rev-list --count 27a9eda..<branch>`; "behind" is measured against
 the **published** `origin/master` so local branches do not make the table churn.
 
 **Fork vs merged upstream:** `git rev-list --left-right --count origin/master...upstream/master`
-is **59 / 32**. The fork-only side is the docs/results tail plus the post-merge docs and the
-model-expansion work; the upstream-only side is what upstream added after `33bc2bd`. Decision
-**D1** (locked 2026-12-16) resolved the split with the **`sync/upstream-2026-12-16`** branch cut
-from `upstream/master` + the fork docs re-applied, not a rebase of published `master`; that line
-is now merged into `master`. The deploy-after-gates decision (`D3`) is still open in
-`.agents/plans/shifter-680m-upstream-merge-2026-12-16.md`, and the deployed K16 engine remains
-`680m-prefill-perf @ d79e268`.
+is **59 / 32** at `origin/master` (`origin/master` excludes local docs commits). The fork-only side
+is the docs/results tail plus the post-merge docs and the model-expansion work; the upstream-only
+side is what upstream added after `33bc2bd`. Decision **D1** (locked 2026-12-16) resolved the
+split with the **`sync/upstream-2026-12-16`** branch cut from `upstream/master` + the fork docs
+re-applied, not a rebase of published `master`; that line is now merged into `master`.
+**D3** (locked 2026-12-16: deploy after gates) + **D4 = (a)** (2026-12-20: gate `master @
+85c15f0`) and **D5 = (a)** (track `61a7e16` separately) live in
+`.agents/plans/shifter-680m-upstream-merge-2026-12-16.md`; `P1-T6` and `P2-T11` PASS (isolated
+clean K16 build: exit 0, 128 SPIR-V), GPU gates `P2-T12` onward await explicit user “go”, and
+the deployed K16 engine remains `680m-prefill-perf @ d79e268`.
 
 ---
 
@@ -201,8 +214,8 @@ is now merged into `master`. The deploy-after-gates decision (`D3`) is still ope
 7. **`sync/*` is the upstream-tracking line, not a fork branch.** It is cut from
    `upstream/master` and carries only documentation commits. Do not push it upstream and do not
    rebase `master` onto it. It is now an ancestor of `master` through the model-expansion
-   branches; keep it as a reference and treat `master` as the build/deploy candidate pending
-   `D3`.
+   branches; keep it as a reference. `D4 = (a)` targets `master @ 85c15f0` for the pending K16
+   gates (`P2-T12` onward, explicit user “go”); deployed engine remains `d79e268`.
 
 ---
 

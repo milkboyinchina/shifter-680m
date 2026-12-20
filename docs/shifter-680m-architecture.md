@@ -123,8 +123,9 @@ section.
 
 - `ENGINE_SERIAL_PREFILL=1` remains available to force one-token-per-step prefill (pre-existing
   debug switch; now also honoured inside `qwen4_prefill`).
-- `serve.py` exposes no `--chunk` / `--layers-per-submit`; serve mode uses the engine defaults
-  `chunk = 4096`, `layersPerSubmit = 2`, which is the configuration the 680M gates measured.
+- `serve.py` exposes `--chunk` (default `4096`; Inkling-2-Mini needs `512`) but not
+  `--layers-per-submit`; serve mode uses the engine defaults `chunk = 4096`, `layersPerSubmit = 2`,
+  which is the configuration the 680M gates measured unless overridden.
 
 ---
 
@@ -165,9 +166,11 @@ were edited so the `hasCoop == true` behaviour is identical to upstream `27a9eda
 | Removed lines without verbatim re-add (port commit) | 125 removed → 93 re-added verbatim under `hasCoop`/`!hasCoop`; 32 classified rewrites (all `&& cooperativeMatrix` refinements, `coopGdn` aliases, `const`-only changes, or default-off opt-ins) |
 
 The invariance audit was done on the port branch. `master` has since absorbed
-upstream's merged engine (PR #29 plus 13 other PRs) and the model-expansion work;
-the fork-side RDNA2 branches remain `!hasCoop`-gated. The post-merge re-audit lives
-in the tuning workspace's `.agents/plans/shifter-680m-upstream-merge-2026-12-16.md`.
+upstream's merged engine (PR #29 plus 14 other contributor PRs + the #33 docs
+commit) and the model-expansion work; the fork-side RDNA2 branches remain
+`!hasCoop`-gated. Upstream has since advanced to `61a7e16` (Python-serving/docs
+only, 0 `src/`/shader changes). The post-merge re-audit lives in the tuning
+workspace's `.agents/plans/shifter-680m-upstream-merge-2026-12-16.md`.
 
 Additive, **default-inert** surfaces (recorded so maintainers know the RDNA3 path is not
 exposed to them):

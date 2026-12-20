@@ -126,7 +126,7 @@ To enable **vision**, add `--mmproj /path/to/mmproj-F16.gguf` (recommended `--ca
 **How small can the carve be?** The carve is not where the weights have to live — they spill into GTT,
 which is the same DRAM — but it *is* where the non-evictable working set has to live:
 
-- the batch/scratch arena: **~2.5 GiB at `chunk=4096`** (scales roughly with `--chunk`, not exposed by `serve.py`);
+- the batch/scratch arena: **~2.5 GiB at `chunk=4096`** (scales roughly with `--chunk`; `serve.py` exposes `--chunk`, default `4096`);
 - the sparse KV: **~22 MiB per 1K tokens of `--capacity`**, and it is a **device-local-only** allocation
   (`bind_sparse_slices` has no host fallback) — it fails hard rather than spilling.
 
