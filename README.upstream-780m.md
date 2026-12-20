@@ -1,10 +1,11 @@
 # shifter-780m
 
-A fast, self-contained **pure-Vulkan** LLM + vision engine and OpenAI-compatible server built specifically for **Linux on AMD Zen 4 APUs (Radeon 780M / `gfx1103`, Mesa RADV)** — zero ROCm, HIP, or CUDA dependencies to build or run.
+A fast, self-contained **pure-Vulkan** LLM + vision engine and OpenAI-compatible server built for **Linux on AMD Zen 4 APUs (Radeon 780M / `gfx1103`, Mesa RADV)** — with automatic non-WMMA Wave32 fallback support for **RDNA2 APUs (Radeon 680M / `gfx1033`)** — zero ROCm, HIP, or CUDA dependencies to build or run.
 
 Headlined by **[Qwen4-35B-A3B](https://huggingface.co/chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF)** (text + vision + SSD n-gram engram + built-in speculative decoding), alongside **[Inkling-2-Mini](https://huggingface.co/chrisjaustin/Inkling-2-Mini-SHI4-GGUF)** and **[Qwen3.6-35B-A3B](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF)**. Ready-to-run GGUF weights are on Hugging Face:
 
 - **Qwen4-35B-A3B (`SHI4 + SQ6 head`, text + vision):** [`chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF`](https://huggingface.co/chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF) *(paired with engram + [`mmproj-F16.gguf`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF))*
+- **Swift-Qwen4-35B-A3B (`SHI4`, community checkpoint by [`@luispabon`](https://github.com/luispabon)):** [`luispabon/Swift-Qwen4-35B-A3B-SHI4-GGUF`](https://huggingface.co/luispabon/Swift-Qwen4-35B-A3B-SHI4-GGUF)
 - **Qwen4-35B-A3B (`EXL3`, direct safetensors):** [`turboderp/Qwen4-35B-A3B-exl3`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) *(native pure-Vulkan `mul1` trellis engine for `4.17bpw_h5_ng8` and `3.17bpw_h4_ng8`)*
 - **Inkling-2-Mini (`SHI4 + DSpark`):** [`chrisjaustin/Inkling-2-Mini-SHI4-GGUF`](https://huggingface.co/chrisjaustin/Inkling-2-Mini-SHI4-GGUF)
 - **Qwen3.6-35B-A3B (`SQ4 + MTP`):** [`hif1000/Qwen3.6-35B-A3B-SQ4-GGUF`](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF)
@@ -34,12 +35,12 @@ Zen 4 laptops and mini-PCs with a Radeon 780M iGPU and unified DDR5 memory can c
 
 | Model | Hugging Face Repo | Prefill (`4K–8K`) | Decode (1-tok) | Decode (Speculative) | Memory | Details |
 |---|---|---:|---:|---:|---|---|
-| **Qwen4-35B-A3B (`EXL3 4.17bpw`)** *(Text + Vision)* | [`turboderp/Qwen4-35B-A3B-exl3`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) | **995–1,021 tok/s** *(warm)* | **24.1–24.2 tok/s** | **43.6–47.1 tok/s** *(MTP `K=3`, 1K–4K)* | `~20.9 GiB` + `889 MB` ViT | [`docs/qwen4.md`](docs/qwen4.md) |
+| **Qwen4-35B-A3B (`EXL3 4.17bpw`)** *(Text + Vision)* | [`turboderp/Qwen4-35B-A3B-exl3`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) | **995–1,036 tok/s** *(warm)* | **25.0 tok/s** *(29.5 w/ `DENSE_SQ=4`)* | **43.6–47.1 tok/s** *(MTP `K=3`, 1K–4K)* | `~20.9 GiB` + `889 MB` ViT | [`docs/qwen4.md`](docs/qwen4.md) |
 | **Qwen4-35B-A3B (`SHI4`)** *(Text + Vision)* | [`chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF`](https://huggingface.co/chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF) | **1,017–1,026 tok/s** *(warm)* / **807 tok/s** *(cold)* | **22.1–22.5 tok/s** | **39.3–40.4 tok/s** *(MTP `K=3`, 1K–4K)* | `~22.9 GiB` + `889 MB` ViT | [`docs/qwen4.md`](docs/qwen4.md) |
 | **Inkling-2-Mini** *(Looped MoE + DSpark)* | [`chrisjaustin/Inkling-2-Mini-SHI4-GGUF`](https://huggingface.co/chrisjaustin/Inkling-2-Mini-SHI4-GGUF) | **702–715 tok/s** | **18.9 tok/s** | **41.7 tok/s** *(coding, `DSpark K=7`)* | `16.70 GiB` + `406 MiB` | [`docs/inkling2.md`](docs/inkling2.md) |
 | **Qwen3.6-35B-A3B** *(Fastest Baseline)* | [`hif1000/Qwen3.6-35B-A3B-SQ4-GGUF`](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF) | **1,168–1,205 tok/s** *(`2.8–3.4× llama.cpp`)* | **27.4 tok/s** | **49.7–54.9 tok/s** *(coding, MTP `K=3`)* | `~21.8 GiB` | [`docs/qwen36.md`](docs/qwen36.md) |
 
-*Measured on an AMD Ryzen 7 8745HS (Zen 4 / Radeon 780M, DDR5-5600, Mesa RADV). See [`PERFORMANCE.md`](PERFORMANCE.md) for full `llama.cpp` Vulkan comparisons.*
+*Measured on an AMD Ryzen 7 8745HS (Zen 4 / Radeon 780M, DDR5-5600, Mesa RADV). See [`PERFORMANCE.md`](PERFORMANCE.md) for full `llama.cpp` Vulkan comparisons. On **RDNA2 / Radeon 680M (`gfx1033`)** (Ryzen 7 7735HS, 32 GB LPDDR5), the automatic Wave32 fallback path reaches **522 tok/s** prefill (`3.67× llama.cpp` Vulkan) and **31–34 tok/s** MTP decode on Qwen4 EXL3 `3.17bpw` with full ViT vision support (contributed by [`@milkboyinchina`](https://github.com/milkboyinchina) in #29).*
 
 ---
 
@@ -165,7 +166,7 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
 - **Responsive desktop while generating:** Runs on a dedicated low-priority Vulkan async-compute queue (`VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR`), keeping your compositor smooth even during 4,000-token prefills.
 - **Instant multi-turn reuse (4-tier KV prefix cache):** Reuses live GPU state, GPU snapshots, pinned system prompts, and disk caches (`~/.cache/shifter-780m/`), including collision-free `(image_token_id, sha256)` prefix matching across Qwen4 image turns.
 - **Prefill progress heartbeats:** Streaming `/v1/chat/completions` emits an OpenAI-compatible `"prefill"` progress chunk roughly every `0.5` seconds during long prefills (`done`, `total`, `tok_s`, `eta_s`), so coding agents know prefill progress and don't time out waiting for the first token.
-- **Sparse paged 200K virtual context:** Allocates KV physical memory only as your conversation grows (`--capacity 204800` default).
+- **Sparse paged 200K virtual context:** Allocates KV physical memory only as your conversation grows (`--capacity 204800` default), with automatic GTT fallback when the device-local heap is full and opt-in Q8 KV cache (`ENGINE_KV_Q8=1`, `-47%` KV memory) + SQ4/SQ5 dense weights (`ENGINE_DENSE_SQ=4`, `+20%` 1-tok decode, frees `~3 GB`) for tight-RAM 24–32 GB machines.
 
 ---
 
@@ -193,5 +194,13 @@ Built on the shoulders of:
 - **Thinking Machines Lab** & **Intuit** for [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) and [`intuit/Inkling-2-Mini-dspark`](https://huggingface.co/intuit/Inkling-2-Mini-dspark).
 - **Unsloth** for the Qwen4 engram & `mmproj-F16.gguf` companion weights in [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) and [`unsloth/Inkling-2-Mini-GGUF`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF).
 - **Ashley Hart** ([`ashhart/TensorFold`](https://github.com/ashhart/TensorFold)) for RDNA3 transposed register-softmax FlashAttention and Vulkan sparse virtual paged KV inspiration.
+
+Community performance & reliability contributions:
+
+- **[`@MikManenti`](https://github.com/MikManenti)** for `gemv_i8` 8-load ILP unrolling (#12), 2-token MoE verify & LDS-staged BF16 router GEMVs (#22), opt-in `ENGINE_DENSE_SQ=4/5` dense projection quantization (#13), opt-in `ENGINE_KV_Q8=1` Q8 KV cache (#19), sparse KV/QSA GTT fallback (#10), custom `ENGINE_MTP_VOCAB_FILE` language shortlists (#26), schema-aware tool-call string argument parsing (#20), and parked conversations + stall watchdog (#23).
+- **[`@crisco-13`](https://github.com/crisco-13)** for batched `pread()`-sourced staged EXL3 weight uploads cutting cold-start load time nearly in half (#31) and opt-in prefill preemption + abort prefix-cache recovery (#27).
+- **[`@luispabon`](https://github.com/luispabon)** for per-layer ViT submissions fixing large-image GPU watchdog timeouts (#25), opt-in Qwen4 reasoning token budgets (#28), and automatic worker recovery after GPU context loss (#17).
+- **[`@takoa`](https://github.com/takoa)** for fixing the inter-subgroup `sRem` race and partial-wave streaming histogram overcount in QSA Top-K (#30).
+- **[`@milkboyinchina`](https://github.com/milkboyinchina)** for full RDNA2 / Radeon 680M (`gfx1033`) support — runtime WMMA gating, Wave32 `dp4a`/FP32-FMA prefill, dense/QSA FlashAttention, and ViT fallback shaders, MTP verify fallbacks, and `ENGINE_NO_WMMA=1` (#29).
 
 Apache License 2.0 — see [`LICENSE`](LICENSE). Third-party `third_party/nlohmann/json.hpp` is MIT-licensed.

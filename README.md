@@ -8,7 +8,9 @@ for prefill, attention, EXL3 GEMM, and the ViT vision path, gated behind
 
 All credit for the engine, the quantization formats, and the RDNA3/WMMA implementation goes
 upstream. Upstream's 780M README is preserved verbatim as
-**[`README.upstream-780m.md`](README.upstream-780m.md)**, and the full RDNA2 port — Wave32
+**[`README.upstream-780m.md`](README.upstream-780m.md)** (refreshed 2026-12-16 from
+`upstream/master @ 33bc2bd`; its text still says `gfx1033` where it means the 680M — Rembrandt
+is `gfx1035`, and `gfx1033` is Van Gogh), and the full RDNA2 port — Wave32
 prefill GEMMs, FlashAttention, MTP verify and ViT vision — was **merged upstream as
 [PR #29](https://github.com/busterwood/shifter-780m/pull/29)** on 2026-12-16 (merge commit
 `f40b67d`; it supersedes the earlier, narrower PR #11, which is closed). Upstream

@@ -44,6 +44,9 @@ struct Weight {
   std::vector<Segment> segments;
   bool rotated = false; // signs -> normalized Hadamard -> input scale
   uint32_t hadamardBlock = 0;
+  // Optional decode-only copy (ENGINE_DENSE_SQ=4|5): H512-rotated SQ{4,5}-G8A1S1 rows.
+  std::string dq, dqScale, dqSigns;
+  uint32_t dqBits = 0;
 };
 
 // A logical parameter's row slice of one weight.
@@ -72,6 +75,12 @@ struct Config {
   std::vector<uint64_t> pleMultipliers;
   std::vector<int64_t> pleHeadOffsets;
   std::vector<int64_t> pleHeadVocabSizes;
+  // Ling-3.0-tiny (bailing_hybrid) fields
+  uint32_t firstKDenseReplace = 0, denseFf = 0;
+  uint32_t qLoraRank = 0, kvLoraRank = 0, qkNopeHeadDim = 0, qkRopeHeadDim = 0, vHeadDim = 0;
+  uint32_t nGroup = 1, topkGroup = 1, numSharedExperts = 0;
+  float kdaLowerBound = 0.0f;
+  bool kdaSafeGate = false, ropeInterleave = false, mlaHeadGate = false;
 };
 
 class Checkpoint {
@@ -91,11 +100,18 @@ public:
   }
   uint64_t tensor_size(const std::string &name) const;
   const std::vector<Bytes> *scatter(const std::string &name) const;
+  // Locate a pointer inside an mmapped EXL3 shard: returns the shard fd and
+  // file offset so callers can pread() the bytes instead of faulting them in
+  // through the mmap (minor-fault page-in is ~2.4x slower than pread here).
+  bool shard_locate(const void *ptr, int &fd, std::size_t &fileOff) const;
   bool embed_exl3(uint32_t token, float *dst) const;
   void release_exl3_page_cache() const;
+  // Free host copies of CPU-decoded tensors already uploaded to the GPU (keeps `keep`).
+  void release_owned(const std::vector<std::string> &names, const void *keep);
   void decode_exl3_head_shortlist(const std::vector<uint32_t> &ids, std::vector<uint8_t> &outSq4,
                                   std::vector<uint16_t> &outScaleBf16) const;
   const Weight &weight(const std::string &name) const;
+  bool has_weight(const std::string &name) const { return weights_.count(name) != 0; }
   // Logical parameter ("text/layers/0/gdn/query") -> slices.
   std::vector<Slice> slices(const std::string &param) const;
   // Name of the tensor behind a whole-tensor parameter (norms, vectors).
@@ -109,6 +125,7 @@ private:
   void parse_header();
   void parse_map(const std::string &json);
   void load_exl3_dir(const std::filesystem::path &dir);
+  void load_exl3_ling_dir(const std::filesystem::path &dir);
 
   struct MappedFile {
     int fd = -1;
@@ -126,6 +143,9 @@ private:
   uint32_t exl3EmbedGroups_ = 0;
   uint32_t exl3EmbedK_ = 0;
   std::vector<float> exl3EmbedSigns_;
+  // Unquantized mmap'd embedding fallback (e.g. Ling BF16/FP16/F32 word_embeddings.weight)
+  const uint8_t *exl3EmbedRaw_ = nullptr;
+  std::string exl3EmbedRawDtype_;
 
   const uint8_t *base_ = nullptr;
   std::size_t size_ = 0;

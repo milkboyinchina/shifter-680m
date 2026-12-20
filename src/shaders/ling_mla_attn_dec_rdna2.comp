@@ -1,0 +1,94 @@
+#version 460
+// Ling-3.0-tiny decode MLA attention, shared compressed KV across all 16 heads.
+// One workgroup per split; 16 Wave32s, one head per wave. Each lane owns 18
+// dimensions (32 * 18 = 576), so a 16-row KV block is loaded once and shared by
+// every head. Output is partial [S, heads, 514]: m, l, acc[512].
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 512) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t qAbs, kvCache, part;
+  uint heads, kvLora, ropeDim, pos0, splits;
+  float scale;
+} p;
+
+const uint BN = 16u;
+const uint ABS = 576u;
+const uint STRIDE = 580u; // 576 + 4: bank-conflict-safe row stride
+shared float sKV[BN][STRIDE];
+
+void main() {
+  uint split = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint h = sg;
+  uint nPos = p.pos0 + 1u;
+  uint chunk = (nPos + p.splits - 1u) / p.splits;
+  uint start = split * chunk;
+  uint end = min(nPos, start + chunk);
+
+  float q[18];
+  float acc[18];
+  [[unroll]] for (uint d = 0u; d < 18u; ++d) {
+    q[d] = 0.0;
+    acc[d] = 0.0;
+  }
+  float m = -1e30;
+  float l = 0.0;
+
+  if (start < end) {
+    if (h < p.heads) {
+      F32 Q = F32(p.qAbs + (uint64_t(h) * ABS + uint64_t(lane) * 18u) * 4u);
+      [[unroll]] for (uint d = 0u; d < 18u; ++d) q[d] = Q.v[d];
+    }
+
+    for (uint block = start; block < end; block += BN) {
+      uint cnt = min(BN, end - block);
+      uint pairs = cnt * 288u; // 576 halfs = 288 packed uints per row
+      for (uint i = tid; i < pairs; i += 512u) {
+        uint row = i / 288u;
+        uint pair = i - row * 288u;
+        uint64_t rowAddr = p.kvCache + uint64_t(block + row) * ABS * 2u;
+        uint w = U32(rowAddr + uint64_t(pair) * 4u).v[0];
+        vec2 hv = unpackHalf2x16(w);
+        uint col = pair * 2u;
+        sKV[row][col] = hv.x;
+        sKV[row][col + 1u] = hv.y;
+      }
+      barrier();
+
+      for (uint j = 0u; j < cnt; ++j) {
+        float part = 0.0;
+        [[unroll]] for (uint d = 0u; d < 18u; ++d)
+          part = fma(q[d], sKV[j][lane * 18u + d], part);
+        float score = subgroupAdd(part) * p.scale;
+
+        float mNew = max(m, score);
+        float alpha = (m <= -1e29) ? 0.0 : exp(m - mNew);
+        float w = (score <= -1e29) ? 0.0 : exp(score - mNew);
+        l = l * alpha + w;
+        [[unroll]] for (uint d = 0u; d < 18u; ++d) {
+          uint dim = lane * 18u + d;
+          float v = (dim < p.kvLora) ? sKV[j][dim] : 0.0;
+          acc[d] = fma(w, v, acc[d] * alpha);
+        }
+        m = mNew;
+      }
+      barrier();
+    }
+  }
+
+  if (h < p.heads) {
+    uint base = uint((uint64_t(split) * p.heads + h) * 514u);
+    if (lane == 0u) {
+      F32(p.part).v[base] = m;
+      F32(p.part).v[base + 1u] = l;
+    }
+    [[unroll]] for (uint d = 0u; d < 18u; ++d) {
+      uint dim = lane * 18u + d;
+      if (dim < p.kvLora)
+        F32(p.part).v[base + 2u + dim] = acc[d];
+    }
+  }
+}

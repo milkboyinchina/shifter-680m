@@ -1,9 +1,11 @@
 #include "vk.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <unistd.h>
 
 namespace vk {
 
@@ -312,6 +314,7 @@ Gpu::~Gpu() {
     }
     vkDestroyPipelineCache(device_, pipeCache_, nullptr);
   }
+  upload_flush(); // never leak staged chunks into resource teardown
   free(staging_);
   for (auto p : pipelines_)
     vkDestroyPipeline(device_, p, nullptr);
@@ -448,6 +451,7 @@ Buffer Gpu::alloc_sparse(std::size_t virtualBytes, const char *what) {
     throw Error(std::string("no device-local sparse memory type for ") + what);
   }
   b.sparseMemType = t;
+  b.sparseTypeBits = req.memoryTypeBits;
   b.sparseAlign = req.alignment;
   VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
   ai.buffer = b.buffer;
@@ -470,7 +474,21 @@ void Gpu::bind_sparse_slices(Buffer &b, uint32_t nSlices, uint64_t sliceStride,
   mai.allocationSize = slabBytes;
   mai.memoryTypeIndex = b.sparseMemType;
   VkDeviceMemory slab = VK_NULL_HANDLE;
-  check(vkAllocateMemory(device_, &mai, nullptr, &slab), what);
+  VkResult ar = vkAllocateMemory(device_, &mai, nullptr, &slab);
+  if (ar == VK_ERROR_OUT_OF_DEVICE_MEMORY || ar == VK_ERROR_OUT_OF_HOST_MEMORY) {
+    // Device-local heap is full: on an APU the GTT (host-visible) heap is the same DRAM,
+    // exactly like Gpu::alloc() falls back. Bind this slab from a host-visible type instead.
+    uint32_t t = find_memory(b.sparseTypeBits,
+                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
+    if (t != UINT32_MAX && t != b.sparseMemType) {
+      mai.memoryTypeIndex = t;
+      ar = vkAllocateMemory(device_, &mai, nullptr, &slab);
+      if (ar == VK_SUCCESS)
+        std::fprintf(stderr, "vk: %s: device-local heap full, slab of %.1f MiB bound from host-visible (GTT) memory\n",
+                     what, double(slabBytes) / 1048576.0);
+    }
+  }
+  check(ar, what);
 
   std::vector<VkSparseMemoryBind> binds(nSlices);
   for (uint32_t s = 0; s < nSlices; ++s) {
@@ -630,6 +648,88 @@ void Gpu::upload(const Buffer &dst, std::size_t offset, const void *src, std::si
     offset += step;
     n -= step;
   }
+}
+
+void Gpu::upload_stage(const Buffer &dst, std::size_t offset, const void *src, std::size_t n) {
+  if (dst.map) { // host-visible destination: direct memcpy, nothing to stage
+    auto tD = std::chrono::steady_clock::now();
+    std::memcpy(static_cast<char *>(dst.map) + offset, src, n);
+    stageDirectNs_ += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - tD).count());
+    return;
+  }
+  if (n >= staging_.size) { // larger than one staging slot: stream it directly
+    upload_flush();
+    auto tD = std::chrono::steady_clock::now();
+    upload(dst, offset, src, n);
+    stageDirectNs_ += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - tD).count());
+    return;
+  }
+  // Flush when the staging buffer is full or the command buffer would carry
+  // an excessive number of copy regions.
+  if (stagedUsed_ + n > staging_.size || staged_.size() >= 4096)
+    upload_flush();
+  auto tCpu = std::chrono::steady_clock::now();
+  std::memcpy(static_cast<char *>(staging_.map) + stagedUsed_, src, n);
+  stageCpuNs_ += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now() - tCpu).count());
+  staged_.push_back({stagedUsed_, dst, offset, n});
+  stagedUsed_ += n;
+}
+
+void Gpu::upload_stage_fd(int fd, std::size_t fileOff, const Buffer &dst, std::size_t offset,
+                          std::size_t n) {
+  if (dst.map) { // host-visible destination: pread straight into the mapping
+    auto tD = std::chrono::steady_clock::now();
+    std::size_t done = 0;
+    while (done < n) {
+      ssize_t r = ::pread(fd, static_cast<char *>(dst.map) + offset + done, n - done,
+                          off_t(fileOff + done));
+      if (r <= 0)
+        throw Error("upload_stage_fd: pread failed");
+      done += std::size_t(r);
+    }
+    stageDirectNs_ += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - tD).count());
+    return;
+  }
+  while (n) {
+    std::size_t step = std::min(n, staging_.size);
+    if (stagedUsed_ + step > staging_.size || staged_.size() >= 4096)
+      upload_flush();
+    auto tCpu = std::chrono::steady_clock::now();
+    std::size_t done = 0;
+    while (done < step) {
+      ssize_t r = ::pread(fd, static_cast<char *>(staging_.map) + stagedUsed_ + done,
+                          step - done, off_t(fileOff + done));
+      if (r <= 0)
+        throw Error("upload_stage_fd: pread failed");
+      done += std::size_t(r);
+    }
+    stageCpuNs_ += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - tCpu).count());
+    staged_.push_back({stagedUsed_, dst, offset, step});
+    stagedUsed_ += step;
+    offset += step;
+    fileOff += step;
+    n -= step;
+  }
+}
+
+void Gpu::upload_flush() {
+  if (staged_.empty())
+    return;
+  auto tGpu = std::chrono::steady_clock::now();
+  begin();
+  for (const auto &sc : staged_)
+    copy(staging_, sc.stagingOff, sc.dst, sc.dstOff, sc.n);
+  submit_wait();
+  stageGpuNs_ += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now() - tGpu).count());
+  stageFlushes_++;
+  staged_.clear();
+  stagedUsed_ = 0;
 }
 
 void Gpu::download(const Buffer &src, std::size_t offset, void *dst, std::size_t n) {

@@ -45,6 +45,10 @@ struct ImageSpan {
   std::vector<float> emb;   // [nx * ny * hidden] FP32 from VisionModel
 };
 
+// MTP draft shortlist order: when ENGINE_MTP_VOCAB_FILE names a file of token ids (one per line, '#' starts a
+// comment, best first), those ids come first and the checkpoint's default proposal order follows.
+std::vector<uint32_t> mtp_proposal_order(const std::vector<uint32_t> &prop, uint32_t vocab);
+
 class Model {
 public:
   Model(const std::filesystem::path &gguf, const std::filesystem::path &spvDir, Options o);
@@ -68,6 +72,7 @@ public:
   void prefill_multimodal(const std::vector<uint32_t> &ids, const std::vector<ImageSpan> &images);
   VisionModel *vision() { return vision_.get(); }
   bool vision_enabled() const { return vision_ != nullptr; }
+  uint64_t kv_row_bytes() const { return kvQ8_ ? kvElemBytes_ : 512u; }
   using ProgressFn = std::function<void(uint32_t doneTokens, uint32_t totalTokens)>;
   void set_progress_cb(ProgressFn cb) { progressCb_ = std::move(cb); }
   // Prefill `ids`, returning log p(targets[i] | ids[0..i]) for every position.
@@ -100,6 +105,7 @@ public:
   uint32_t max_verify() const { return isInkling_ ? 8u : 5u; }
   bool is_inkling() const { return isInkling_; }
   bool is_qwen4() const { return isQwen4_; }
+  bool is_ling() const { return isLing_; }
   void verify_forward(const std::vector<uint32_t> &tokens,
                       std::vector<std::vector<float>> &outLogits);
   // Commit the first `keep` tokens (1 <= keep <= tokens.size()) from the last
@@ -234,6 +240,34 @@ private:
                             std::vector<std::vector<float>> &outLogits);
   void qwen4_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
                            const std::vector<float> &finalLogits, bool mtpHasFirst);
+  // ---- Ling-3.0-tiny (bailing_hybrid: KDA + MLA + MoE), see ling.hpp
+  void ling_init(const std::filesystem::path &spv);
+  void ling_upload_weights();
+  void ling_linear_i8(const std::string &wname, uint64_t inAddr, uint32_t T,
+                      uint64_t outAddr, bool swiglu = false);
+  void ling_linear_exl3(const std::string &wname, uint64_t inAddr, uint32_t T,
+                        uint64_t outAddr, uint32_t outStride, uint32_t outColOff = 0,
+                        bool swiglu = false);
+  void ling_dense(const std::string &wname, uint64_t inAddr, uint32_t T, uint64_t outAddr,
+                  uint32_t outStride = 0, uint32_t outColOff = 0, bool swiglu = false);
+  void ling_linear_bf16(const std::string &wname, uint64_t inAddr, uint32_t T,
+                        uint64_t outAddr);
+  void ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, uint32_t mlaIdx);
+  void ling_head(uint64_t xLastAddr);
+  std::vector<float> ling_step(uint32_t token, int stopAfter);
+  void ling_prefill(const std::vector<uint32_t> &ids);
+  bool ling_timestamps_enabled() const;
+  void ling_reset_decode();
+  void ling_reset_profile();
+  void ling_begin_call();
+  void ling_begin_submit();
+  void ling_submit_wait(uint32_t pos0, uint32_t T, uint32_t mlaIdx,
+                        const char *phase, uint32_t chunk, uint32_t token);
+  void ling_emit_call(const char *phase, uint32_t pos0, uint32_t T,
+                      uint32_t chunk, uint32_t token);
+  void ling_accumulate_decode();
+  void ling_emit_decode_average();
+  void ling_stamp(const char *what);
   void U32Set(uint32_t expert);
   const vk::Pipeline &sq_pipe(const sq::Weight &w);
   const vk::Pipeline &quant_pipe(uint32_t K, bool swiglu = false, bool inFp16 = false);
@@ -270,6 +304,10 @@ private:
   std::unique_ptr<VisionModel> vision_;
   bool isInkling_ = false;
   bool isQwen4_ = false;
+  bool isLing_ = false;
+  bool lingMlaLegacy_ = false;
+  uint32_t lingPosSchedule_ = 0; // 0=strict (default chart), 1=mid (keep chunk < 4K), 2=flat
+  vk::Buffer denseCnt_; // host-visible [T, 0] for dense exl3_gemm_rdna2 (tiles == 0)
   uint32_t inkSlots_ = 0;
   uint32_t qsaLayers_ = 0;
   uint64_t pleRingOff_ = 0;
@@ -281,6 +319,8 @@ private:
   std::vector<std::array<uint32_t, 4>> ropeCoords_;
   uint32_t qsaCommitted_ = 0;
   uint32_t kvElemBytes_ = 512;
+  bool kvQ8_ = false;              // ENGINE_KV_Q8=1: Qwen4 KV rows = 256 int8 + 8 fp16 block maxima (272 B)
+  uint32_t kvSlabTokens_ = 1024;   // sparse KV commit granularity (4096 for Q8 rows: 4096 * 272 = 17 * 64 KiB)
   bool mtpEnabled_ = false;
   uint32_t mtpKvLayer_ = 0;
   uint32_t gdnLayers_ = 0;
@@ -291,6 +331,31 @@ private:
   uint32_t pos_ = 0;
   std::vector<std::string> stamps_;
   std::map<std::string, double> timing_;
+  struct LingProfile {
+    bool enabled = false;
+    bool hist = false;
+    vk::Buffer histBuf;
+    uint32_t histLayers = 0;
+    uint32_t histLayer = 0;
+    uint32_t histSubmitBegin = 0;
+    uint64_t submitId = 0;
+    uint32_t callSubmits = 0;
+    uint32_t callMla = 0;
+    double callGpuMs = 0.0;
+    double callHostWaitMs = 0.0;
+    double callMaxGpuMs = 0.0;
+    double callMaxHostWaitMs = 0.0;
+    std::map<std::string, double> callStages;
+    uint32_t decodeToken = 0;
+    uint32_t decodeSamples = 0;
+    uint32_t decodeSubmits = 0;
+    double decodeGpuMs = 0.0;
+    double decodeHostWaitMs = 0.0;
+    double decodeMaxGpuMs = 0.0;
+    double decodeMaxHostWaitMs = 0.0;
+    std::map<std::string, double> decodeStages;
+  };
+  LingProfile lingProf_;
   std::vector<float> trace_;
   std::vector<float> lastLogits_;
   void emit_prefill_progress(uint32_t chunkStart, uint32_t chunkLen, uint32_t total,

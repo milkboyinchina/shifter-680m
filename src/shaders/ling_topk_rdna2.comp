@@ -1,0 +1,95 @@
+#version 460
+// Ling-3.0-tiny (bailing_hybrid) DeepSeek-V3-style group-limited sigmoid router (RDNA2-safe).
+// E <= 256 experts (Ling-3.0-tiny: E=128, K=8, nGroup=8, topkGroup=4, routeScale=2.5).
+// scores = sigmoid(logits); routed = scores + expert_bias;
+// Per group of (E / nGroup) experts: group_score = sum of top-2 routed scores in group;
+// Pick top topkGroup groups, mask other experts to -inf, pick top K experts by routed;
+// Gather unbiased scores[sel[k]], renormalize w = score / (sum + 1e-20) * routeScale;
+// Write wts[K] = 1.0 so combine_moe.comp adds the unscaled shared expert.
+// Grid: (T, 1, 1), local_size_x = 32 (one Wave32 per token).
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 32) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t logits, bias, sel, wts;
+  uint E, K, nGroup, topkGroup;
+  float routeScale;
+} p;
+
+shared float sScore[256];
+shared float sRouted[256];
+shared float sGrpScore[32];
+shared uint sGrpAllow[32];
+
+void main() {
+  uint lane = gl_SubgroupInvocationID;
+  uint tok = gl_WorkGroupID.x;
+  F32 L = F32(p.logits + uint64_t(tok) * p.E * 4u);
+  F32 B = F32(p.bias);
+  U32 SEL = U32(p.sel + uint64_t(tok) * p.K * 4u);
+  F32 WTS = F32(p.wts + uint64_t(tok) * (p.K + 1u) * 4u);
+
+  for (uint e = lane; e < p.E; e += 32u) {
+    float s = sigmoid(L.v[e]);
+    sScore[e] = s;
+    sRouted[e] = s + (p.bias != uint64_t(0) ? B.v[e] : 0.0);
+  }
+  barrier();
+
+  uint grpSize = p.E / p.nGroup;
+  if (lane < p.nGroup) {
+    float m1 = -1e30, m2 = -1e30;
+    uint base = lane * grpSize;
+    for (uint i = 0u; i < grpSize; ++i) {
+      float v = sRouted[base + i];
+      if (v > m1) { m2 = m1; m1 = v; }
+      else if (v > m2) { m2 = v; }
+    }
+    sGrpScore[lane] = m1 + m2;
+    sGrpAllow[lane] = 0u;
+  }
+  barrier();
+
+  // Select topkGroup groups (ties -> lower group index)
+  for (uint g = 0u; g < p.topkGroup; ++g) {
+    float gs = (lane < p.nGroup && sGrpAllow[lane] == 0u) ? sGrpScore[lane] : -1e30;
+    float mx = subgroupMax(gs);
+    uint gid = subgroupMin((gs == mx && lane < p.nGroup && sGrpAllow[lane] == 0u) ? lane : 0xFFFFFFFFu);
+    if (lane == gid) sGrpAllow[gid] = 1u;
+    barrier();
+  }
+
+  // Mask out experts from non-selected groups
+  for (uint e = lane; e < p.E; e += 32u) {
+    if (sGrpAllow[e / grpSize] == 0u) sRouted[e] = -1e30;
+  }
+  barrier();
+
+  // Select top-K experts (ties -> lower expert index)
+  float pickedScore[16];
+  uint pickedId[16];
+  float sumScore = 0.0;
+  for (uint k = 0u; k < p.K; ++k) {
+    float best = -1e30;
+    uint bi = 0xFFFFFFFFu;
+    for (uint e = lane; e < p.E; e += 32u) {
+      float v = sRouted[e];
+      if (v > best) { best = v; bi = e; }
+    }
+    float mx = subgroupMax(best);
+    uint id = subgroupMin(best == mx ? bi : 0xFFFFFFFFu);
+    if (id != 0xFFFFFFFFu && (id & 31u) == lane) sRouted[id] = -1e30;
+    barrier();
+    float sc = (id != 0xFFFFFFFFu) ? sScore[id] : 0.0;
+    pickedScore[k] = sc;
+    pickedId[k] = id;
+    sumScore += sc;
+  }
+
+  float denom = (p.K > 1u) ? (sumScore + 1e-20) : 1.0;
+  if (lane < p.K) {
+    SEL.v[lane] = pickedId[lane];
+    WTS.v[lane] = (pickedScore[lane] / denom) * p.routeScale;
+  }
+  if (lane == 0u) WTS.v[p.K] = 1.0;
+}
