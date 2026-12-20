@@ -1,0 +1,43 @@
+#version 460
+// Ling-3.0-tiny DFlash draft token argmax (RDNA2-safe).
+// logits [T, vocab] FP32 -> outIds [T] uint32 (first strict maximum = lowest index).
+// Grid: (T, 1, 1), local_size_x = 256.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t logits, outIds;
+  uint vocab, T, stride;
+} p;
+
+shared float sVal[256];
+shared uint sIdx[256];
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  if (row >= p.T) return;
+  F32 L = F32(p.logits + uint64_t(row) * p.stride * 4u);
+  float best = -3.402823466e38;
+  uint bi = 0u;
+  for (uint i = tid; i < p.vocab; i += 256u) {
+    float v = L.v[i];
+    if (v > best || (v == best && i < bi)) {
+      best = v;
+      bi = i;
+    }
+  }
+  sVal[tid] = best;
+  sIdx[tid] = bi;
+  barrier();
+  if (tid == 0u) {
+    float bv = sVal[0];
+    uint bidx = sIdx[0];
+    for (uint i = 1u; i < 256u; ++i) {
+      if (sVal[i] > bv || (sVal[i] == bv && sIdx[i] < bidx)) {
+        bv = sVal[i];
+        bidx = sIdx[i];
+      }
+    }
+    U32(p.outIds).v[row] = bidx;
+  }
+}

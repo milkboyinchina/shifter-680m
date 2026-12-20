@@ -910,7 +910,9 @@ def main():
     test_group_topk_golden()
     run_cpp_loader_tests(repo_root)
     test_serve_py_detection(repo_root)
-    print("\nALL P3-T3 HOST & ORACLE TESTS PASSED!")
+    import test_ling_dflash_host
+    test_ling_dflash_host.main(repo_root)
+    print("\nALL P3-T3 + LING DFLASH HOST & ORACLE TESTS PASSED!")
 
 
 if __name__ == "__main__":

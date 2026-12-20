@@ -285,6 +285,17 @@ int serve_stdio(Model &m) {
             draftSeen.insert(dtok);
             if (stop.count(dtok)) break;
           }
+        } else if (m.ling_dflash_enabled()) {
+          // Ling-3.0-tiny DFlash chain (anchor-inclusive linear block; greedy drafts).
+          auto props = m.ling_dflash_draft_block(tok0, K);
+          for (uint32_t dtok : props) {
+            SparseDist q;
+            q.items.emplace_back(dtok, 1.0);
+            draftDists.push_back(std::move(q));
+            batch.push_back(dtok);
+            draftSeen.insert(dtok);
+            if (stop.count(dtok)) break;
+          }
         } else if (sp.temperature <= 0.f && sp.presence == 0.f && sp.repetition == 1.0f) {
           for (uint32_t d = 0; d < K; ++d) {
             float peak = 1.0f;

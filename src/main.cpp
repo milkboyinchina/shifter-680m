@@ -472,7 +472,7 @@ int main(int argc, char **argv) try {
   }
   if (hiddenLayer >= 0) return 0;
   std::vector<uint32_t> out{tok};
-  if (o.specK > 0 && m.mtp_enabled() && gen > 1) {
+  if (o.specK > 0 && (m.mtp_enabled() || m.ling_dflash_enabled()) && gen > 1) {
     auto argmax = [](const std::vector<float> &v) -> uint32_t {
       return uint32_t(std::max_element(v.begin(), v.end()) - v.begin());
     };
@@ -506,6 +506,9 @@ int main(int argc, char **argv) try {
       auto tD0 = clk::now();
       if (m.dspark_enabled()) {
         auto props = m.dspark_draft_block(nextTok, K);
+        for (uint32_t p : props) batch.push_back(p);
+      } else if (m.ling_dflash_enabled()) {
+        auto props = m.ling_dflash_draft_block(nextTok, K);
         for (uint32_t p : props) batch.push_back(p);
       } else {
         const auto specConf = eng::spec_conf_thresholds();

@@ -226,7 +226,7 @@ void Model::verify_layer(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t gdnIdx
 
 void Model::verify_forward(const std::vector<uint32_t> &tokens,
                            std::vector<std::vector<float>> &outLogits) {
-  if (!mtpEnabled_)
+  if (!mtpEnabled_ && !(isLing_ && ling_dflash_enabled()))
     throw sq::Error("verify_forward requires MTP enabled");
   if (isInkling_) {
     inkling_verify_forward(tokens, outLogits);
@@ -234,6 +234,10 @@ void Model::verify_forward(const std::vector<uint32_t> &tokens,
   }
   if (isQwen4_) {
     qwen4_verify_forward(tokens, outLogits);
+    return;
+  }
+  if (isLing_) {
+    ling_verify_forward(tokens, outLogits);
     return;
   }
   const uint32_t Tn = uint32_t(tokens.size());
@@ -301,6 +305,11 @@ void Model::verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
   }
   if (isQwen4_) {
     qwen4_verify_commit(tokens, keep, finalLogits, mtpHasFirst);
+    return;
+  }
+  if (isLing_) {
+    (void)mtpHasFirst;
+    ling_verify_commit(tokens, keep, finalLogits);
     return;
   }
   const uint32_t Tn = uint32_t(tokens.size());

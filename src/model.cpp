@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "ling_dflash.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -261,6 +262,7 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
 }
 
 Model::~Model() {
+  if (lingDflash_) lingDflash_->release(gpu_);
   for (auto &sn : snapshots_) {
     gpu_.free(sn.state);
     gpu_.free(sn.kv);
@@ -283,6 +285,7 @@ Model::~Model() {
   gpu_.free(mtpHeadScale_);
   gpu_.free(mtpArgmaxBuf_);
   gpu_.free(specState_);
+  gpu_.free(specKdaIn_);
   gpu_.free(specGdnQkv_);
   gpu_.free(specGdnAb_);
   gpu_.free(specHiddens_);
@@ -1240,6 +1243,7 @@ constexpr char kKvSnapMagic[8] = {'S', 'H', 'F', 'T', 'K', 'V', '0', '1'};
 } // namespace
 
 bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
+  if (isLing_ && lingDflash_) return false; // draft context KV is not serialized
   if (slot >= snapshots_.size() || !snapshots_[slot].valid || !snapshots_[slot].hasKv ||
       snapshots_[slot].pos == 0 || snapshots_[slot].mropeActive)
     return false;
@@ -1329,6 +1333,7 @@ bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
 }
 
 bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
+  if (isLing_ && lingDflash_) return false; // draft context KV would be stale
   std::ifstream in(path, std::ios::binary);
   if (!in)
     return false;

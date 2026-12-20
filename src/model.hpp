@@ -20,6 +20,8 @@
 
 namespace eng {
 
+class LingDFlash;
+
 struct Options {
   uint32_t capacity = 204800; // KV positions (200K sparse paged by default)
   bool verbose = false;
@@ -82,13 +84,16 @@ public:
   const std::vector<float> &current_logits() const { return lastLogits_; }
   bool mtp_enabled() const { return mtpEnabled_; }
   bool dspark_enabled() const { return dspark_ != nullptr; }
-  uint32_t spec_k() const { return mtpEnabled_ ? opt_.specK : 0u; }
+  bool ling_dflash_enabled() const { return lingDflash_ != nullptr; }
+  uint32_t spec_k() const { return (mtpEnabled_ || lingDflash_) ? opt_.specK : 0u; }
   const std::vector<uint32_t> &mtp_shortlist() const {
     return dspark_ ? dspark_->shortlist() : mtpVocabIds_;
   }
   std::vector<uint32_t> dspark_draft_block(uint32_t anchorTok, uint32_t K,
                                            std::vector<std::vector<float>> *outLogits = nullptr,
                                            bool adaptive = true);
+  std::vector<uint32_t> ling_dflash_draft_block(uint32_t anchorTok, uint32_t K,
+                                                std::vector<std::vector<float>> *outLogits = nullptr);
   // Run one MTP draft step at MTP position `mtpPos` given `token` and hidden
   // state (either `useChainHidden == false` -> main model's last hidden state,
   // or `true` -> previous MTP step's output hidden state). Writes draft logits
@@ -102,7 +107,7 @@ public:
   // snapshots GDN state, runs all tokens in one GPU submission, returns all T
   // full-vocab logit vectors without advancing pos_. Follow with verify_commit.
   static constexpr uint32_t MaxVerify = 8;
-  uint32_t max_verify() const { return isInkling_ ? 8u : 5u; }
+  uint32_t max_verify() const { return isInkling_ ? 8u : (isLing_ ? 16u : 5u); }
   bool is_inkling() const { return isInkling_; }
   bool is_qwen4() const { return isQwen4_; }
   bool is_ling() const { return isLing_; }
@@ -252,8 +257,11 @@ private:
                   uint32_t outStride = 0, uint32_t outColOff = 0, bool swiglu = false);
   void ling_linear_bf16(const std::string &wname, uint64_t inAddr, uint32_t T,
                         uint64_t outAddr);
-  void ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, uint32_t mlaIdx);
+  void ling_layer(uint32_t L, uint32_t T, uint32_t pos0, uint32_t kdaIdx, uint32_t mlaIdx,
+                  bool captureKda = false);
   void ling_head(uint64_t xLastAddr);
+  void ling_head_batch(uint64_t xAddr, uint32_t T, uint64_t outLogitsAddr);
+  void ling_lm_head_batch(uint64_t xNormAddr, uint32_t T, uint64_t outLogitsAddr);
   std::vector<float> ling_step(uint32_t token, int stopAfter);
   void ling_prefill(const std::vector<uint32_t> &ids);
   bool ling_timestamps_enabled() const;
@@ -268,6 +276,12 @@ private:
   void ling_accumulate_decode();
   void ling_emit_decode_average();
   void ling_stamp(const char *what);
+  void ling_store_draft_context(uint32_t T, uint32_t pos0);
+  void ling_verify_forward(const std::vector<uint32_t> &tokens,
+                           std::vector<std::vector<float>> &outLogits);
+  void ling_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
+                          const std::vector<float> &finalLogits);
+  uint32_t lingTmax_ = 0;
   void U32Set(uint32_t expert);
   const vk::Pipeline &sq_pipe(const sq::Weight &w);
   const vk::Pipeline &quant_pipe(uint32_t K, bool swiglu = false, bool inFp16 = false);
@@ -297,9 +311,11 @@ private:
   vk::Buffer scratch_, state_, kv_, io_, batch_;
   vk::Buffer mtpShortlist_, mtpHeadCore_, mtpHeadScale_, mtpArgmaxBuf_;
   vk::Buffer specState_, specGdnQkv_, specGdnAb_, specHiddens_, specTaps_;
+  vk::Buffer specKdaIn_;
   uint32_t lastVerifyT_ = 0;
   std::vector<uint32_t> mtpVocabIds_;
   std::unique_ptr<DsparkEngine> dspark_;
+  std::unique_ptr<LingDFlash> lingDflash_;
   std::unique_ptr<ple::EngramTable> pleTable_;
   std::unique_ptr<VisionModel> vision_;
   bool isInkling_ = false;

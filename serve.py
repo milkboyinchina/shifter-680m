@@ -2665,7 +2665,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default=os.path.join(HERE, "models/Qwen3.6-35B-A3B-SQ4.gguf"))
     ap.add_argument("--draft", default="",
-                    help="Optional DSpark drafter GGUF (e.g. models/inkling2/Inkling-2-Mini-DSpark.gguf)")
+                    help="Optional drafter: DSpark GGUF (Inkling) or DFlash draft directory "
+                         "(Ling-3.0-tiny-UBTree/model.safetensors dir)")
     ap.add_argument("--engram", default="",
                     help="Optional PLE engram GGUF for Qwen4 (auto-detected next to --model if omitted)")
     ap.add_argument("--mmproj", default="",
@@ -2705,7 +2706,8 @@ def main():
                          "on iGPUs; prefer a larger N (e.g. 8192) when long prefills are much more "
                          "common than cancels")
     ap.add_argument("--spec-k", type=int, default=None,
-                    help="Speculative draft tokens per step (0 to disable; defaults to 7 with --draft, else 3)")
+                    help="Speculative draft tokens per step (0 to disable; defaults to 7 with --draft, else 3; "
+                         "Ling DFlash supports 1..15)")
     ap.add_argument("--mtp-vocab", type=int, default=None,
                     help="Draft shortlist vocabulary size (0 for full vocab; defaults to 0 with --draft, else 65536)")
     ap.add_argument("--compaction", choices=("off", "mask", "bg_mask"), default="off",
