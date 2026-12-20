@@ -45,8 +45,8 @@ every spilled expert and have never been executed here. See
 | EXL3 / INT8 / BF16 GEMM | WMMA tiles | Wave32 GEMMs (`exl3_gemm_rdna2`, `gemm_i8_rdna2`, `gemm_bf16_rdna2`, HC up-mix) |
 | Vision (`--mmproj`) | WMMA ViT | `vit_gemm_f16_rdna2` + `vit_attn_rdna2` (0 spills) |
 | VRAM allocation | upstream order | VRAM-first KV/QSA commit on `!hasCoop` (avoids the 2 s `amdgpu` ring-timeout / `MODE2` wedge) |
-| Verified model | Qwen4-35B-A3B (SHI4, EXL3 4.17bpw), Qwen3.6, Inkling-2 | **Qwen4-35B-A3B EXL3 3.17bpw + IQ4_NL engram** (text 4K–131K, MTP, vision); **EXL3 is the only loadable format on RDNA2** |
-| RDNA3 code paths | reference | **unchanged** — 0 `Makefile` lines, 19/19 WMMA shaders byte-identical (static audit; no 780M silicon was available here) |
+| Verified model | Qwen4-35B-A3B (SHI4, EXL3 4.17bpw), Qwen3.6, Inkling-2 | **Qwen4-35B-A3B EXL3 3.17bpw + IQ4_NL engram** (default; text 4K–131K, MTP, vision), **Inkling-2-Mini EXL3** (32K cap, plain decode) and **Ling-3.0-tiny EXL3** (131K cap, plain decode); **EXL3 is the only loadable format on RDNA2** |
+| RDNA3 code paths | reference | **not modified by the RDNA2 port** — the port made 0 `Makefile` edits; on current `master` 15/19 WMMA shaders present at `27a9eda` are byte-identical and the other 4 changed only in upstream #19 (Q8 KV cache, guarded off on RDNA2). Static audit; no 780M silicon was available here |
 | HSA/HIP add-in | optional `WITH_HSA=1` | **not supported on RDNA2** (hardcodes `gfx1103`); pure-Vulkan build only |
 
 ## Headline 680M results
@@ -74,6 +74,15 @@ EXL3 3.17bpw profile, so the decode
 comparison is "best daily-driver config each", not an equal-algorithm benchmark. Full tables,
 ranges, memory envelopes and reproduction commands:
 [`docs/shifter-680m-performance.md`](docs/shifter-680m-performance.md).
+
+**Other EXL3 families verified since** (separate models, not comparable to the Qwen4 rows
+above): Inkling-2-Mini (`sc_3.10bpw`, 32K cap, plain decode) measures **158.7 pp / 12.6 tg**
+at 1K and **112.8 / 12.2** at 3.5K; Ling-3.0-tiny (`mul1` 4.0bpw, 131K cap, plain decode)
+measures **530.0 / 40.9** at 1K and **408.8 / 39.0** at 3.5K on the current branch (published
+baseline **447.8 / 31.9** and **249.3 / 24.3**). Both ran on isolated staging builds that are
+now merged into `master`; the deployed K16 engine (`680m-prefill-perf @ d79e268`) predates
+them. Conditions and caveats:
+[`docs/shifter-680m-performance.md`](docs/shifter-680m-performance.md) §10.
 
 ## Ceiling on the 680M — how much is left?
 
@@ -138,8 +147,9 @@ Roughly in order of expected value:
    with double-digit headroom left.
 5. **dGPU measurements** for the `gfx10` parts: the validated traffic model predicts ≈72 tok/s
    1-token / ≈158 MTP on a 16 GB card, but nothing has run on one.
-6. **Verify on RDNA3** (780M): the RDNA3 path is statically invariant (0 `Makefile` lines, 19/19 WMMA
-   shaders byte-identical) and `ENGINE_NO_WMMA=1` lets a 780M owner exercise the RDNA2 path, but no
+6. **Verify on RDNA3** (780M): the RDNA3 path is statically invariant (the port made 0 `Makefile`
+   edits; 15/19 WMMA shaders from `27a9eda` are byte-identical, the other 4 changed only in
+   upstream #19) and `ENGINE_NO_WMMA=1` lets a 780M owner exercise the RDNA2 path, but no
    RDNA3 silicon was available here.
 
 Already tried and measured — please don't re-spend the time: Phase 2 EXL3 GEMM tiling (`−2.7 %`
@@ -154,8 +164,10 @@ GEMMs are WMMA-only).
 |---|---|---:|---|
 | **Qwen4-35B-A3B** ([base](https://huggingface.co/Qwen/Qwen4-35B-A3B)) | [`turboderp/Qwen4-35B-A3B-exl3`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) `3.17bpw_h4_ng8` + `IQ4_NL` engram from [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | ~16.6 GiB | text 4K–131K, MTP `K=4`, 3-rep `pp`/`tg` gates, `--check-decode` / `--check-verify` |
 | **Qwen4-35B-A3B + vision** | the above + `mmproj-F16.gguf` ([same repo](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)) | +~889 MiB | UI/OCR, chart, photo; prompts up to ~2K tokens, 5/5 HTTP 200 |
+| **Inkling-2-Mini** ([base](https://huggingface.co/thinkingmachines/Inkling-2-Mini)) | [`turboderp/Inkling-2-Mini-exl3`](https://huggingface.co/turboderp/Inkling-2-Mini-exl3) `sc_3.10bpw` | ~10.0 GiB weights (+ KV) | text 4K–32K, plain decode; `--capacity 32768 --chunk 512 --spec-k 0`, 3-rep `pp`/`tg` |
+| **Ling-3.0-tiny** ([base](https://huggingface.co/inclusionAI/Ling-3.0-tiny)) | [`milkboyinchina/Ling-3.0-tiny-EXL3-4.0bpw-mul1`](https://huggingface.co/milkboyinchina/Ling-3.0-tiny-EXL3-4.0bpw-mul1) | ~4.1 GiB weights (+ KV) | text up to 131K, plain decode; `--capacity 131072 --spec-k 0`, 3-rep `pp`/`tg` |
 
-**Loadable, not yet verified on the 680M:**
+**Loadable, smoke-tested, not benchmarked on the 680M:**
 
 | Model | Checkpoint | Resident | Why it should work |
 |---|---|---:|---|
@@ -201,7 +213,8 @@ checkpoint found so far gets there by mixing unsupported widths: `Mia-AiLab/…-
 `toriset/…-2.0bpw-v2` (2-bit), and `tekosML/…-EXL3-16GB` (14.1 GiB — **all experts 3-bit ✓, but a
 6-bit `lm_head`**). The stock `3.17bpw_h4_ng8` is 16.97 GiB, already over budget. The nearest
 loadable-ish candidate is the tekosML checkpoint once its single head tensor is re-quantized to
-4-bit; until then, 16 GB means llama.cpp + GGUF.
+4-bit; until then, no Qwen4 checkpoint fits 16 GB. (Outside the Qwen4 family, Ling-3.0-tiny EXL3
+at 4.10 GiB does fit; see the [user guide §5](docs/shifter-680m-user-guide.md).)
 
 **The real 16 GB unlock would be a smaller Qwen4-family model.**
 [`Theunixroot/Qwen4-9B-A3B`](https://huggingface.co/Theunixroot/Qwen4-9B-A3B) is a Qwen4-MoE text
@@ -217,23 +230,23 @@ project (loader + quant path + kernels + numerics gates), not a download.
 
 ### Model expansion (ongoing)
 
-Qwen4 is the only family verified on the 680M; widening that set is the current development
-track. Candidates are tracked in a curated, evidence-backed catalog that marks each one
-launchable, blocked or broken, so nothing is presented as an option before it has evidence.
-As of 2026-12-18:
+Qwen4 is the default family, but it is no longer the only one verified on the 680M: Inkling-2-Mini
+and Ling-3.0-tiny now load and run through their EXL3 paths too. Candidates are tracked in a
+curated, evidence-backed catalog that marks each one launchable, blocked or broken, so nothing is
+presented as an option before it has evidence. As of 2026-12-20:
 
-| Candidate | State | Main blocker |
+| Candidate | State | Notes |
 |---|---|---|
-| **Inkling-2-Mini** (EXL3 `sc_3.10bpw`; 3-bit experts, 5-bit head) | feasibility spike in progress | `inkling2_loop_text` has no EXL3 loader or dispatch; 144 dense attention tensors are 7-bit (CPU-decode to INT8 needed); RDNA2 prefill is 1 token/step |
-| **Ling-3.0-tiny** (EXL3) | planned | KDA linear attention + MLA + MoE graph missing; the community quant uses the unsupported `mcg` codebook, so a `mul1` re-quant is needed |
-| **MiniCPM5-15B-A2.5B** (EXL3) | planned | no `minicpm5_moe` graph; upstream ExLlamaV3 lacks it too, so quantization is blocked upstream |
-| **LFM2.5-8B-A1B**, **ZAYA1.5-8B-Diffusion** | deferred | dropped in favor of Ling-3.0-tiny / non-autoregressive block diffusion with no EXL3 asset |
+| **Inkling-2-Mini** (EXL3 `sc_3.10bpw`; 3-bit experts, 5-bit head) | **benchmarked** | 32K cap (`--chunk 512`), plain decode: pp 158.7 / tg 12.6 at 1K, pp 112.8 / tg 12.2 at 3.5K. The SHI4 + DSpark path remains RDNA3-only (WMMA). |
+| **Ling-3.0-tiny** (EXL3 `mul1` 4.0bpw) | **benchmarked** | 131K cap, plain decode: pp 530.0 / tg 40.9 at 1K, pp 408.8 / tg 39.0 at 3.5K on the current branch (published baseline 447.8 / 31.9 and 249.3 / 24.3). DFlash speculative decoding was tried and parked — `K=0` is fastest on the K16. |
+| **MiniCPM5-15B-A2.5B** (EXL3) | deferred | no `minicpm5_moe` graph; upstream ExLlamaV3 lacks it too, so quantization is blocked upstream. |
+| **LFM2.5-8B-A1B** | deferred | dropped by user decision in favor of Ling-3.0-tiny; no `lfm2_moe` graph. |
+| **ZAYA1.5-8B-Diffusion** | deferred | non-autoregressive block diffusion with no EXL3 asset. |
 
-No new model has passed a correctness gate or a K16 smoke test yet, so Qwen4 remains the only
-supported family. The expansion is text-only base decode first; vision, MTP and draft heads for
-new families come later. Promotion is strictly gated: numeric parity against a CPU reference,
-then a K16 load smoke, then a 3-rep benchmark only on an explicit "go" — anything short of that
-stays non-launchable in the catalog.
+New families are text-only base decode first; vision, MTP and draft heads for them come later.
+Promotion stays strictly gated: numeric parity against a CPU reference, then a K16 load smoke,
+then a 3-rep benchmark only on an explicit "go" — anything short of that stays non-launchable in
+the catalog. Qwen4 remains the default profile.
 
 ## Quick Start (Radeon 680M)
 
@@ -296,6 +309,10 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json \
 Add `--mmproj models/qwen4/mmproj-F16.gguf` for images (use `--capacity 32768`–`65536` when
 vision is enabled; 131K + vision is unproven on 8 GB of VRAM). `serve.py` has **no built-in
 authentication** — keep it on loopback or put it behind an authenticated proxy.
+
+For the other verified families, drop the engram/vision/MTP flags: Inkling-2-Mini needs
+`--capacity 32768 --chunk 512 --spec-k 0`, and Ling-3.0-tiny `--capacity 131072 --spec-k 0`.
+See the [user guide §2](docs/shifter-680m-user-guide.md) for the per-model limits.
 
 ### 4. Test
 
@@ -426,9 +443,11 @@ First run on a new `gfx103x` part, in this order:
 
 ## Radeon 780M / RDNA3 users
 
-This fork's `master` contains **both** paths and does not modify the RDNA3 one: the `Makefile`
-is unmodified and all 19 upstream WMMA shaders are byte-identical to `27a9eda` (static audit;
-no 780M silicon was available here). Upstream remains the tested 780M target — read
+This fork's `master` contains **both** paths. The RDNA2 port itself did not modify the RDNA3
+path: it made 0 `Makefile` edits, and on current `master` 15 of the 19 WMMA shaders present at
+`27a9eda` are still byte-identical — the 4 that differ were changed by upstream #19 (Q8 KV
+cache), a feature guarded off on RDNA2. Static audit only; no 780M silicon was available here.
+Upstream remains the tested 780M target — read
 [`README.upstream-780m.md`](README.upstream-780m.md),
 [`ARCHITECTURE.md`](ARCHITECTURE.md), and [`PERFORMANCE.md`](PERFORMANCE.md). 780M maintainers
 can exercise the RDNA2 fallbacks on real hardware with `ENGINE_NO_WMMA=1`.
@@ -452,8 +471,8 @@ can exercise the RDNA2 fallbacks on real hardware with `ENGINE_NO_WMMA=1`.
 - **[`BRANCHES.md`](BRANCHES.md)** — every branch in this fork and upstream, which PR each
   one feeds, and the upstream PRs that touch the same files.
 - **[`docs/qwen4.md`](docs/qwen4.md)**, [`docs/inkling2.md`](docs/inkling2.md),
-  [`docs/qwen36.md`](docs/qwen36.md) — per-model technical details (only Qwen4 is verified on
-  680M).
+  [`docs/qwen36.md`](docs/qwen36.md) — upstream per-model technical details (780M-oriented;
+  680M status for Qwen4, Inkling-2-Mini and Ling-3.0-tiny is in the user guide §2).
 - **Upstream 780M docs:** [`README.upstream-780m.md`](README.upstream-780m.md),
   [`ARCHITECTURE.md`](ARCHITECTURE.md), [`PERFORMANCE.md`](PERFORMANCE.md),
   [`INT4.md`](INT4.md).

@@ -40,8 +40,9 @@ Rembrandt, a PCI id, or "680M". Mesa RADV exposes `VK_KHR_cooperative_matrix` on
 `false` branch — not just the 680M. The other gates are `minSubgroupSize = 32` with `COMPUTE` in
 `requiredSubgroupSizeStages` (RADV: GFX10+; gfx9/Vega is 64-only and cannot run this code),
 `bufferDeviceAddress`/`shaderInt64`, `shaderFloat16`/`shaderInt8`, and accelerated 4×8 `dp4a`,
-all of which `gfx103x` advertises. What is *not* portable is the memory budget: the verified
-checkpoint wants ~20 GB of GPU-visible memory. Compatibility on other parts is therefore an
+all of which `gfx103x` advertises. What is *not* portable is the memory budget: the Qwen4
+checkpoint wants ~20 GB of GPU-visible memory (Inkling-2-Mini and Ling-3.0-tiny need much less;
+see §6). Compatibility on other parts is therefore an
 **audit, not a test result** — see the README's
 [Other RDNA2 GPUs and APUs](../README.md#other-rdna2-gpus-and-apus) section for the
 per-part estimate table and the validation order.
@@ -53,7 +54,9 @@ per-part estimate table and the validation order.
 
 ## 2. Fork-modified and fork-added files
 
-Exact list from `git diff 27a9eda..HEAD --stat` (upstream `master` at `27a9eda`):
+List from the original port (diff against upstream `master @ 27a9eda`, as merged in PR #29).
+Later model-expansion work added more `*_rdna2.comp` shaders (Ling, Inkling EXL3), so this is
+not the complete current tree:
 
 | File | Status | Role in the RDNA2 path |
 |---|---|---|
@@ -73,18 +76,21 @@ Exact list from `git diff 27a9eda..HEAD --stat` (upstream `master` at `27a9eda`)
 | `README.md`, `docs/shifter-680m-user-guide.md` | modified/added | Fork front door and generic 680M user guide (this docs set). |
 
 Eight new shaders, one modified shader, eight modified engine C++ sources plus `vk.hpp`, and a
-bench-harness change. No `Makefile` change (see §5). The full `27a9eda..HEAD` diff is 26 files: the 21 in the
+bench-harness change at the port commit. No `Makefile` change from the port (see §5). The full
+port-era diff was 26 files: the 21 in the
 table above (code, build/bench harness, and the port's own docs) plus 5 documentation-only files
-added by this docs overhaul (`README.upstream-780m.md`, `docs/shifter-680m-architecture.md`,
+added by the docs overhaul (`README.upstream-780m.md`, `docs/shifter-680m-architecture.md`,
 `docs/shifter-680m-performance.md`, and the 2-line scope banners in `ARCHITECTURE.md` /
 `PERFORMANCE.md`).
 
 ### Scope of the RDNA2 batched-prefill work
 
 Batched (chunked) prefill on `!hasCoop` is implemented on the **Qwen4 path**
-(`qwen4_prefill`). Inkling-2 and the generic/Qwen3.6 prefill path keep their existing
-one-token-per-step fallback when cooperative matrix is unavailable. Those architectures are
-**untested on 680M**; see [`shifter-680m-user-guide.md`](shifter-680m-user-guide.md) §2.
+(`qwen4_prefill`), and on the EXL3 paths for **Inkling-2-Mini** (`inkling_prefill`)
+and **Ling-3.0-tiny** (`ling_prefill`). The generic/Qwen3.6 prefill path keeps its
+existing one-token-per-step fallback when cooperative matrix is unavailable.
+SHI4/SQ4 checkpoints remain RDNA3-only; see
+[`shifter-680m-user-guide.md`](shifter-680m-user-guide.md) §2.
 
 ---
 
@@ -153,10 +159,15 @@ were edited so the `hasCoop == true` behaviour is identical to upstream `27a9eda
 
 | Check | Result |
 |---|---|
-| `git diff 27a9eda..HEAD -- Makefile` | **0 lines** — the build graph, shader list and flags are untouched |
-| WMMA shaders (`#extension GL_KHR_cooperative_matrix` at `27a9eda`) | **19**, **0 touched**, byte-identical |
-| New `*_rdna2.comp` declaring the cooperative-matrix extension | **0 of 8** |
-| Removed lines without verbatim re-add | 125 removed → 93 re-added verbatim under `hasCoop`/`!hasCoop`; 32 classified rewrites (all `&& cooperativeMatrix` refinements, `coopGdn` aliases, `const`-only changes, or default-off opt-ins) |
+| `git diff 27a9eda..HEAD -- Makefile` | **0 lines** from the RDNA2 port itself; current `master` differs only through merged upstream PRs (13 lines), not from this fork's RDNA2 work |
+| WMMA shaders (`#extension GL_KHR_cooperative_matrix` at `27a9eda`) | **19**: 15 byte-identical on current `master`; the other 4 changed only in upstream PR #19 (Q8 KV cache), which is guarded off on RDNA2 |
+| New `*_rdna2.comp` declaring the cooperative-matrix extension | **0** |
+| Removed lines without verbatim re-add (port commit) | 125 removed → 93 re-added verbatim under `hasCoop`/`!hasCoop`; 32 classified rewrites (all `&& cooperativeMatrix` refinements, `coopGdn` aliases, `const`-only changes, or default-off opt-ins) |
+
+The invariance audit was done on the port branch. `master` has since absorbed
+upstream's merged engine (PR #29 plus 13 other PRs) and the model-expansion work;
+the fork-side RDNA2 branches remain `!hasCoop`-gated. The post-merge re-audit lives
+in the tuning workspace's `.agents/plans/shifter-680m-upstream-merge-2026-12-16.md`.
 
 Additive, **default-inert** surfaces (recorded so maintainers know the RDNA3 path is not
 exposed to them):
@@ -184,8 +195,10 @@ inspection) plus the default-inert list above — not a 780M benchmark run.
 - **Vision at long context is unproven.** `--mmproj` was verified with prompts up to ~2,090
   tokens. A full 131K-token prompt *with* the 889 MB vision arena would very likely exceed the
   8,192 MiB carve; use `--capacity 32768`–`65536` for vision until measured.
-- **Only Qwen4-35B-A3B (EXL3 3.17bpw + IQ4_NL engram) is verified** on 680M. SHI4 and 4.17bpw
-  checkpoints, Inkling-2, and Qwen3.6 are untested there.
+- **Verified on the 680M (EXL3 only):** Qwen4-35B-A3B 3.17bpw + IQ4_NL engram (default; 131K,
+  MTP, vision), Qwen4 4.17bpw (4K smoke), Inkling-2-Mini `sc_3.10bpw` (32K cap, plain decode)
+  and Ling-3.0-tiny `mul1` 4.0bpw (131K, plain decode). SHI4/SQ4/SQ6 checkpoints and Qwen3.6 are
+  untested there (their GEMMs are WMMA-only on RDNA2).
 - **No HSA/HIP add-in.** RDNA2 uses the pure-Vulkan build only.
 - **No expert cache and no CPU compute path.** What looks like "offloading" is static tiering at
   load: Tier-1 tensors claim device-local arenas first, cold routed `moe.experts.*` cores spill to

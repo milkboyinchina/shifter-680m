@@ -1,6 +1,6 @@
 # Branches — `shifter-680m` and its upstream
 
-**Last verified:** 2026-12-16 (live `git fetch --all --prune` + `gh pr list`)
+**Last verified:** 2026-12-20 (`git fetch --all --prune`, local refs + `git ls-remote --heads origin`)
 **Upstream:** [`busterwood/shifter-780m`](https://github.com/busterwood/shifter-780m)
 **Fork:** [`milkboyinchina/shifter-680m`](https://github.com/milkboyinchina/shifter-680m)
 
@@ -9,9 +9,10 @@ The fork is **not** a GitHub network fork (no `parent`), so PRs to upstream were
 across the whole upstream repository, which is why the port PR was **#29**, not #2.
 
 **2026-12-16 headline: the RDNA2 port is merged upstream.** PR #29 was merged by
-`@busterwood` as `f40b67d`, in the same batch as 13 other contributor PRs. Upstream `master`
-is now `33bc2bd` and carries the full 680M path. The fork's `master` still has the docs/results
-tail that was never part of the PR, so it is **not** an ancestor of upstream — see §3.
+`@busterwood` as `f40b67d`, in the same batch as 13 other contributor PRs. The fork has since
+merged the upstream engine plus its model-expansion work into its own `master`, published at
+**`85c15f0`**; upstream `master` has meanwhile advanced to **`61a7e16`**. See §3 for the current
+relationship.
 
 ---
 
@@ -21,7 +22,7 @@ tail that was never part of the PR, so it is **not** an ancestor of upstream —
 |---|---|
 | Repo | `busterwood/shifter-780m` |
 | Branches | `master` only |
-| `master` tip | **`33bc2bd`** (`docs: link community Swift-Qwen4-35B-A3B SHI4 checkpoint (#33)`) |
+| `master` tip | **`61a7e16`** (upstream has advanced 32 commits since the fork last merged it at `33bc2bd`) |
 | Fork base | `27a9eda` (the commit the fork's RDNA2 branch was cut from, 2026-12-09) |
 | Merge commit for our port | **`f40b67d`** — `Merge pull request #29 from milkboyinchina/680m-upstream-pr` (2026-12-16 11:29:57 UTC) |
 | Local remote configured? | **yes** — `upstream` (fetch only; push URL is `no_push`) |
@@ -96,30 +97,32 @@ Default branch: **`master`**.
 
 | Branch | Tip | Status |
 |---|---|---|
-| `master` | `ba32cb5` on `origin/master` (+ unpushed docs commits) | published, **current fork default**; the local docs tail is unlisted and drifts — check `git status` |
-| `dev` | `ee9cf2b` | published, 29 commits behind `master` |
+| `master` | `85c15f0` | published, **current fork default** (in sync with `origin/master`) |
+| `dev` | `ee9cf2b` | published, 107 commits behind `master` |
 | `680m-upstream-pr` | `95f62bc` | published, **merged PR #29 head** (code only) |
 | `680m-vision-rdna2` | `d98afb1` | published, ancestor of `master` |
 | `680m-prefill-perf` | `d79e268` | published, ancestor of `master` — **the currently deployed K16 engine** |
 | `680m-support` | `2a1fdbe` | published, **PR #11 head (closed)** — kept for reference, do not delete |
-
-`680m-prefill-rdna2` exists **locally only** (never pushed). `sync/upstream-2026-12-16` is
-**local only** — see §3.
+| `model-expand/ling-tiny` | `da33d19` | published (2026-12-19), ancestor of `master`; Ling-3.0-tiny EXL3 baseline |
+| `model-expand/inkling2` | `f5fdff5` | **local only**, merged into `master` 2026-12-20 |
+| `model-expand/ling-dflash` | `fdf8826` | **local only**, merged into `master` 2026-12-20 (DFlash parked) |
+| `model-expand/ling-perf` | `134b917` | **local only**, merged into `master` 2026-12-20; checked out in `.worktrees/shifter-680m-ling` |
+| `680m-prefill-rdna2` | `c00eafb` | **local only** (never pushed) |
+| `sync/upstream-2026-12-16` | `5a9f638` | **local only**; upstream-tracking line, now an ancestor of `master` |
 
 ---
 
 ## 3. Local branches
 
-Two lines of history now exist:
+The sync line has since been merged into the fork line, so `master` now contains everything:
 
-1. the **fork line** (`27a9eda → … → master`), linear, docs-and-port history that ends with the
-   680M front door; and
-2. the **sync line** (`upstream/master @ 33bc2bd` + one docs commit), which is upstream's merged
-   engine plus this fork's documentation, and is the line to build and deploy.
+1. the **fork line** (`27a9eda → … → 85c15f0`) — the port and docs history;
+2. the **sync line** (`upstream/master @ 33bc2bd` + one docs commit, `5a9f638`), merged in
+   through the model-expansion branches; and
+3. the **model-expansion line** (`model-expand/*`), merged into `master` on 2026-12-20.
 
-The **fork** history is **linear — no merge commits** (upstream now has merge commits from this
-batch; the fork chain does not). Every branch is a pointer on one chain, and all seven
-non-`exp/*` branches are contained in `master`:
+`master` is **no longer linear**: the 2026-12-20 merges added merge commits. The long port
+chain below is still linear up to the docs tail; the newer branches are listed in the table.
 
 ```
 27a9eda  ← old upstream base (fork cut point)
@@ -139,31 +142,39 @@ non-`exp/*` branches are contained in `master`:
    e46ec68   results: add Pi binary-star demo
    ee9cf2b   results: add full binary-star analysis and verdict                  ◀ dev, origin/dev
    …         29 docs/script/comment-only commits (BRANCHES, review scripts, docs)
-   ba32cb5   docs: reframe the stop note as an invitation to take it further     ◀ origin/master
-   …         local docs-only commits (merge records, BRANCHES) — not published  ◀ master
+   ba32cb5   docs: reframe the stop note as an invitation to take it further     ◀ old origin/master
+   …         docs / results / review-script commits
+   5a9f638   sync/upstream-2026-12-16 (upstream @ 33bc2bd + fork docs)            ◀ merged into master
+   …         model-expand/* work (Inkling-2, Ling-3.0-tiny, DFlash, perf)        ◀ merged 2026-12-20
+   85c15f0   Merge branch 'model-expand/inkling2' into master                    ◀ origin/master, master
 ```
 
 | Branch | Tip | Tracks | Ahead of `27a9eda` | Behind `origin/master` | Purpose / state |
 |---|---|---|---:|---:|---|
-| `master` | `ba32cb5` | `origin/master` (+ local docs) | 44 | — | Default branch; fork front door + RDNA2 port + results + review scripts. |
-| `dev` | `ee9cf2b` | `origin/dev` | 15 | 29 | Older integration copy; the user guide's clone step still points here. Fast-forward to `master` only when asked. |
-| `680m-upstream-pr` | `95f62bc` | `origin/680m-upstream-pr` | 9 | 35 | **Merged PR #29 head.** Code only, branched from `27a9eda`; never put fork docs on it. Now redundant with upstream `master`; keep for history. |
-| `680m-vision-rdna2` | `d98afb1` | `origin/680m-vision-rdna2` | 10 | 34 | Historical: vision + user guide. Content is in `master`; reference only. |
-| `680m-prefill-perf` | `d79e268` | `origin/680m-prefill-perf` | 7 | 37 | Historical: FlashAttention milestone. **This is the engine binary deployed on the K16** (no vision, no post-merge PRs). Reference only as source. |
-| `680m-prefill-rdna2` | `c00eafb` | — (**local only**) | 5 | 39 | Historical: M3 prefill + hang fix. Reference only; push only if you want it public. |
-| `680m-support` | `2a1fdbe` | `origin/680m-support` | 3 | 41 | **PR #11 head, closed 2026-12-13.** Keep — do not delete; it is the link target in #11's history. |
-| `sync/upstream-2026-12-16` | `upstream/master` + 1 docs commit | — (**local only**) | 1 ahead of `33bc2bd`, 0 behind | upstream's merged engine (`#29` + 13 PRs) with this fork's docs re-applied, docs-only diff (27 files). **Build/deploy candidate** — builds clean on the K16; `master` stays the fallback. |
+| `master` | `85c15f0` | `origin/master` | 122 | — | Default branch; fork front door + RDNA2 port + upstream engine + model expansion. |
+| `dev` | `ee9cf2b` | `origin/dev` | 15 | 107 | Older integration copy; the user guide's clone step still points here. Fast-forward to `master` only when asked. |
+| `680m-upstream-pr` | `95f62bc` | `origin/680m-upstream-pr` | 9 | 113 | **Merged PR #29 head.** Code only, branched from `27a9eda`; never put fork docs on it. Now redundant with upstream `master`; keep for history. |
+| `680m-vision-rdna2` | `d98afb1` | `origin/680m-vision-rdna2` | 10 | 112 | Historical: vision + user guide. Content is in `master`; reference only. |
+| `680m-prefill-perf` | `d79e268` | `origin/680m-prefill-perf` | 7 | 115 | Historical: FlashAttention milestone. **This is the engine binary deployed on the K16** (no vision, no post-merge PRs). Reference only as source. |
+| `680m-prefill-rdna2` | `c00eafb` | — (**local only**) | 5 | 117 | Historical: M3 prefill + hang fix. Reference only; push only if you want it public. |
+| `680m-support` | `2a1fdbe` | `origin/680m-support` | 3 | 119 | **PR #11 head, closed 2026-12-13.** Keep — do not delete; it is the link target in #11's history. |
+| `model-expand/ling-tiny` | `da33d19` | `origin/model-expand/ling-tiny` | 68 | 54 | Published 2026-12-19. Ling-3.0-tiny EXL3 baseline (447.8 / 31.9 @1K, 249.3 / 24.3 @3.5K). Merged into `master`. |
+| `model-expand/inkling2` | `f5fdff5` | — (**local only**) | 66 | 56 | Inkling-2-Mini EXL3 (32K cap). Merged into `master` 2026-12-20. |
+| `model-expand/ling-dflash` | `fdf8826` | — (**local only**) | 71 | 51 | Ling DFlash speculative decoding; **parked** (`K=0` fastest). Merged into `master` 2026-12-20. |
+| `model-expand/ling-perf` | `134b917` | — (**local only**) | 73 | 49 | Ling perf (shared-KV MLA + native 4-bit EXL3 dense). Merged into `master` 2026-12-20; checked out in `.worktrees/shifter-680m-ling`. |
+| `sync/upstream-2026-12-16` | `5a9f638` | — (**local only**) | 64 | 58 | `upstream/master @ 33bc2bd` + one docs commit (27 files, docs-only diff). **Now an ancestor of `master`** through the model-expansion branches; 1 ahead / 32 behind current `upstream/master @ 61a7e16`. |
 
 "Ahead of `27a9eda`" = `git rev-list --count 27a9eda..<branch>`; "behind" is measured against
-the **published** `origin/master` so the local docs tail does not make the table churn.
+the **published** `origin/master` so local branches do not make the table churn.
 
 **Fork vs merged upstream:** `git rev-list --left-right --count origin/master...upstream/master`
-is **35 / 54**. The fork-only side is the entire `95f62bc..master` docs/results tail (the 9 port
-commits are shared); the upstream-only side is the other 13 PRs + the maintainer docs commits.
-Any local unpushed commit shifts the left number by one, which is why this table is anchored to
-`origin/master`. So the fork is **ahead in documentation, behind in engine code**. Decision
-**D1** (locked 2026-12-16) resolved it with the **`sync/upstream-2026-12-16`** branch cut from
-`upstream/master` + the fork docs re-applied, not a rebase of published `master`.
+is **59 / 32**. The fork-only side is the docs/results tail plus the post-merge docs and the
+model-expansion work; the upstream-only side is what upstream added after `33bc2bd`. Decision
+**D1** (locked 2026-12-16) resolved the split with the **`sync/upstream-2026-12-16`** branch cut
+from `upstream/master` + the fork docs re-applied, not a rebase of published `master`; that line
+is now merged into `master`. The deploy-after-gates decision (`D3`) is still open in
+`.agents/plans/shifter-680m-upstream-merge-2026-12-16.md`, and the deployed K16 engine remains
+`680m-prefill-perf @ d79e268`.
 
 ---
 
@@ -178,7 +189,8 @@ Any local unpushed commit shifts the left number by one, which is why this table
    (`.agents/plans/archive/shifter-680m-rdna2-port-2026-12-10.md`, §6.8), not in this repo.
 3. **`master` mirrors the fork's public state, not upstream.** Keeping it equal to upstream
    `27a9eda` was the original intent but is long gone; the fork made the RDNA2 work its front
-   door on purpose, and upstream has since moved to `33bc2bd` with the port included.
+   door on purpose, and upstream merged the port. `master` now also carries the upstream engine
+   from `33bc2bd` and the model-expansion work, but trails current upstream (`61a7e16`).
 4. **Pushing needs an explicit instruction** naming the branch. This repository has no
    auto-push, no force-push, and no tag pushes. Never rebase published `master`.
 5. **Do not delete `680m-support`** while #11 is referenced from #29's description and prior
@@ -187,9 +199,10 @@ Any local unpushed commit shifts the left number by one, which is why this table
    for review; never push them, never open a PR from them, and never merge them into
    `master`/`dev` without a fresh explicit instruction.
 7. **`sync/*` is the upstream-tracking line, not a fork branch.** It is cut from
-   `upstream/master` and carries only documentation commits. Do not push it upstream, do not
-   rebase `master` onto it, and do not merge it back into `master` — promote it by making it
-   the build/deploy source, and keep `master` as the fallback.
+   `upstream/master` and carries only documentation commits. Do not push it upstream and do not
+   rebase `master` onto it. It is now an ancestor of `master` through the model-expansion
+   branches; keep it as a reference and treat `master` as the build/deploy candidate pending
+   `D3`.
 
 ---
 

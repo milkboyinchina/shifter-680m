@@ -21,7 +21,7 @@ cd shifter-680m
 export PATH="$HOME/.local/opt/vulkan-sdk/1.4.363.1/x86_64/bin:$PATH"
 make -j$(nproc)
 ```
-This produces `build/engine` and compiles all SPIR-V shaders into `build/spv/` (including the RDNA2 `*_rdna2.spv` fallbacks). RDNA3 (`780M`) execution paths remain 100% untouched; RDNA3 users can also test the RDNA2 fallback path via `ENGINE_NO_WMMA=1`.
+This produces `build/engine` and compiles all SPIR-V shaders into `build/spv/` (including the RDNA2 `*_rdna2.spv` fallbacks). All RDNA2 work is gated on `!hasCoop`, so the RDNA3 (`780M`) execution path is not modified by this fork; RDNA3 users can also test the RDNA2 fallback path via `ENGINE_NO_WMMA=1`.
 
 ### Python Environment (for OpenAI-Compatible Server)
 ```bash
@@ -37,13 +37,15 @@ python3 -m venv .venv
 
 | Model | Format | Resident Size | Radeon 680M Status |
 |---|---|---:|---|
-| **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** + IQ4_NL engram | [EXL3 `3.17bpw`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) + [`IQ4_NL` engram](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | **~16.6 GiB** | **Verified (Recommended)** — 4K–131K text + MTP `K=4` |
+| **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** + IQ4_NL engram | [EXL3 `3.17bpw`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) + [`IQ4_NL` engram](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | **~16.6 GiB** | **Verified (Recommended)** — 4K–131K text + MTP `K=4`; the default |
 | **Qwen4 Vision (`--mmproj`)** | [`mmproj-F16.gguf`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | **+~889 MiB** | **Verified** (UI/OCR, charts, photos; prompts up to ~2K tokens) |
-| Qwen4-35B-A3B | EXL3 [`4.17bpw`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) | ~20.9 GiB | Same kernels; **untested** on 680M, tight on 32 GB |
+| [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | [EXL3 `sc_3.10bpw`](https://huggingface.co/turboderp/Inkling-2-Mini-exl3) | **~10.0 GiB** | **Verified** — 4K/32K smoke + 3-rep benchmark; `--capacity 32768 --chunk 512 --spec-k 0` |
+| [Ling-3.0-tiny](https://huggingface.co/inclusionAI/Ling-3.0-tiny) | [EXL3 `mul1` 4.0bpw](https://huggingface.co/milkboyinchina/Ling-3.0-tiny-EXL3-4.0bpw-mul1) | **~4.1 GiB** | **Verified** — smoke to 131K + 3-rep benchmark; `--capacity 131072 --spec-k 0` |
+| Qwen4-35B-A3B | EXL3 [`4.17bpw`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) | ~20.9 GiB | Smoke-verified at 4K (loads and answers); longer context/MTP untested, tight on 32 GB |
 | Qwen4-35B-A3B | [`SHI4`](https://huggingface.co/chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF) | ~22.9 GiB | **RDNA3 only** — SHI4 prefill GEMMs are WMMA |
 | Qwen4-35B-A3B | EXL3 `2.17bpw_h3` / `2.65bpw_h4` | ~13.1 GiB (est.) | **Not loadable** — 2-bit trellis has no kernel (see below) |
 | [Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) | [`SQ4`](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF) | ~21.8 GiB | **RDNA3 only** — SQ4 prefill GEMMs are WMMA |
-| [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | [`SHI4`](https://huggingface.co/chrisjaustin/Inkling-2-Mini-SHI4-GGUF) + [DSpark](https://huggingface.co/intuit/Inkling-2-Mini-dspark) | ~16.7 GiB | **RDNA3 only** — SHI4 prefill GEMMs are WMMA |
+| [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | [`SHI4`](https://huggingface.co/chrisjaustin/Inkling-2-Mini-SHI4-GGUF) + [DSpark](https://huggingface.co/intuit/Inkling-2-Mini-dspark) | ~16.7 GiB | **RDNA3 only** — SHI4 prefill GEMMs are WMMA; DSpark is WMMA-only and refused on RDNA2 |
 
 **Format × GPU (important):** only **EXL3** (plus the `int8`/`bf16` dense paths) has RDNA2 kernels.
 The SHI4 / SQ4 / SQ6 GEMMs are WMMA-only — `gemm*`/`gemm_sq128` pipelines are created inside
@@ -108,7 +110,7 @@ To enable **vision**, add `--mmproj /path/to/mmproj-F16.gguf` (recommended `--ca
 | `--compaction` | `bg_mask` (long multi-turn) or `off` | Automatically masks older tool outputs past 24K tokens. |
 | `--no-thinking` | Optional | Disables Qwen4 `<think>` reasoning block for direct coding/JSON tasks. |
 
-*Note:* `serve.py` does not expose `--chunk` or `--layers-per-submit`; `engine --serve` uses safe built-in defaults (`chunk=4096`, `layersPerSubmit=2`).
+*Note:* `serve.py` exposes `--chunk` (Inkling-2-Mini needs `512`) but not `--layers-per-submit`; defaults are `chunk=4096`, `layersPerSubmit=2`.
 
 ---
 
@@ -116,7 +118,7 @@ To enable **vision**, add `--mmproj /path/to/mmproj-F16.gguf` (recommended `--ca
 
 | System RAM | BIOS UMA Carve | Recommended Max Context (Qwen4 EXL3 3.17bpw) | Notes |
 |---|---|---|---|
-| **16 GB** | any | **not viable for this engine** | The smallest checkpoint shifter loads is Inkling-2-Mini at ~16.7 GiB — nothing left for the OS. For 16 GB boxes use llama.cpp with a GGUF (e.g. MiniCPM5-15B-A2.5B Q3 ≈ 6.8 GB); shifter has no loader for those architectures. |
+| **16 GB** | any | **Not viable for Qwen4** (needs ~20.5 GiB GPU total); **Ling-3.0-tiny EXL3 fits** (≈4.9 GiB GPU at 131K) but is untested on a 16 GB box | The smallest Qwen4 EXL3 is 16.97 GiB before KV/batch. Ling-3.0-tiny is 4.10 GiB of weights; for other models use llama.cpp with a GGUF or a bigger machine. |
 | **24 GB** | 8 GB | `4K`–`16K` (tight) | Expect swap pressure above 16K; a smaller carve cuts context further. |
 | **32 GB** | **8 GB** | **Up to `131K` text** (~20.5 GiB GPU total, ~8 GiB OS free) / **`32K`–`64K` with `--mmproj`** | Verified on 32 GB LPDDR5 with 8 GB UMA; VRAM-first ordering keeps KV & hot weights in VRAM. |
 | **64 GB** | 8–16 GB | **`131K`+ text & vision** | Ample headroom for 4.17bpw / SHI4 checkpoints as well. |
@@ -138,7 +140,7 @@ Smaller carves are not "just slower": they reintroduce the timeout failure mode 
 context. Changing the carve is a BIOS operation and a reboot; it is also outside this workspace's
 rules (the split is intentionally left at 8 GB).
 
-- **Storage:** Reserve ~22 GB on fast NVMe SSD for the streamed `IQ4_NL` engram file plus ~17 GB for the EXL3 weights (and ~900 MB for `mmproj-F16.gguf` if using vision).
+- **Storage:** Reserve ~22 GB on fast NVMe SSD for the streamed `IQ4_NL` engram file plus ~17 GB for the EXL3 weights (and ~900 MB for `mmproj-F16.gguf` if using vision). Inkling-2-Mini EXL3 is ~11.1 GB and Ling-3.0-tiny EXL3 ~4.1 GB, both without an engram.
 
 ---
 

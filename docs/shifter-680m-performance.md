@@ -21,7 +21,7 @@ generation, different shader path (WMMA vs Wave32 FP32-FMA), different memory su
 | UMA carve | **8 GB** VRAM carve-out (BIOS); Linux `free` sees ~23.7 GB |
 | Driver | Mesa RADV **26.0.8**, Vulkan **1.4.335** (`RADV REMBRANDT`) |
 | OS / power | Linux, CPU governor **`powersave`** with `amd_pstate=active` (deliberately not modified) |
-| Model | Qwen4-35B-A3B, **EXL3 3.17bpw** (`3.17bpw_h4_ng8`) + `IQ4_NL` engram |
+| Model | Qwen4-35B-A3B, **EXL3 3.17bpw** (`3.17bpw_h4_ng8`) + `IQ4_NL` engram; other verified models: Inkling-2-Mini EXL3, Ling-3.0-tiny EXL3 (§10) |
 | Runtime | this fork, pure-Vulkan build (`make`, no `WITH_HSA`), `chunk=4096`, `layersPerSubmit=2` |
 
 **Caveats that apply to every table below:**
@@ -309,3 +309,30 @@ Measured against the hardware limits, these numbers are within roughly **10–15
 prefill at 79–86 % of the practical roofline. The per-axis table, the reasons the wall is where it
 is, and the open problems worth beating are in the README's
 ["Ceiling on the 680M"](../README.md#ceiling-on-the-680m--how-much-is-left) section.
+
+## 10. Other verified models (EXL3, 2026-12-18/20)
+
+Qwen4 remains the default, but Inkling-2-Mini and Ling-3.0-tiny also run on this 680M through
+their EXL3 paths. These are **different models, tokenizers, quantizations and context caps**
+than Qwen4 (which uses MTP `K=4`), so they are not an equal-algorithm A/B against it.
+
+| Model | Cap / flags | Prompt | `pp` tok/s | `tg` tok/s | Peak GTT / VRAM |
+|---|---|---:|---:|---:|---:|
+| Inkling-2-Mini `sc_3.10bpw` | `--capacity 32768 --chunk 512 --spec-k 0` | 1K | 158.68 (157.88–158.68) | 12.6 | 2,899 / 8,111 MB |
+| | | 3.5K | 112.84 (112.77–112.90) | 12.2 | |
+| Ling-3.0-tiny `mul1` 4.0bpw | `--capacity 131072 --spec-k 0` | 1K | 529.95 (529.47–529.95) | 40.9 (40.7–41.0) | 81 / 4,855 MB |
+| | | 3.5K | 408.8 (408.8–408.9) | 39.0 (38.9–39.0) | |
+
+- Protocol: 1 warmup + 3 reps, unique leading nonce, `temperature 0`, `max_tokens 256`,
+  `cache=miss`, timings from `serve.py` stderr `chat:` lines.
+- The Inkling row is `model-expand/inkling2 @ f5fdff5` (now merged into `master`); the Ling row
+  is `model-expand/ling-perf @ 134b917` (P1 shared-KV MLA + P3 native 4-bit EXL3 dense, all
+  defaults). The public `da33d19` Ling baseline was 447.8 / 31.9 at 1K and 249.3 / 24.3 at
+  3.5K with 5,061 MB VRAM. The deployed K16 engine is still `680m-prefill-perf @ d79e268`,
+  which predates both, so these numbers belong to the staged builds.
+- Ling DFlash speculative decoding was measured and parked: `K=0` was fastest on the K16
+  (31.9 / 24.3 tok/s vs 24.6 / 17.9 at `K=4`, worse at `K=6/8/12`), so serve Ling with
+  `--spec-k 0`.
+- Against `llama.cpp` Q5_K_M on the same box, the final Ling build wins 3 of 4 throughput
+  metrics (+8.0 % 1K `pp`, +2.8 % 1K `tg`, +0.8 % 3.5K `tg`; −29.3 % 3.5K `pp`) at ~30 % less
+  GPU memory. Not an equal-quant A/B.
