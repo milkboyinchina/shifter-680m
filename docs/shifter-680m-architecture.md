@@ -170,7 +170,7 @@ upstream's merged engine (PR #29 plus 14 other contributor PRs + the #33 docs
 commit) and the model-expansion work; the fork-side RDNA2 branches remain
 `!hasCoop`-gated. Upstream has since advanced to `61a7e16` (Python-serving/docs
 only, 0 `src/`/shader changes). The post-merge re-audit lives in the tuning
-workspace's `.agents/plans/shifter-680m-upstream-merge-2026-12-16.md`.
+workspace's `.agents/plans/archive/shifter-680m-upstream-merge-2026-12-16.md`.
 
 Additive, **default-inert** surfaces (recorded so maintainers know the RDNA3 path is not
 exposed to them):

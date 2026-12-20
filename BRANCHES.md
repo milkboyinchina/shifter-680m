@@ -96,7 +96,7 @@ What this means for the 680M:
 
 Full per-PR verdicts (written pre-merge): `.agents/prs/upstream-overlap-review-2026-12-14.md`
 (original) and `.agents/prs/upstream-overlap-review-2026-12-15.md` (#31/#27 delta).
-Post-merge work: `.agents/plans/shifter-680m-upstream-merge-2026-12-16.md`. Regenerate the
+Post-merge work (completed/archived): `.agents/plans/archive/shifter-680m-upstream-merge-2026-12-16.md`. Regenerate the
 open-PR table with `scripts/upstream-watch.sh`.
 
 ---
@@ -184,10 +184,11 @@ side is what upstream added after `33bc2bd`. Decision **D1** (locked 2026-12-16)
 split with the **`sync/upstream-2026-12-16`** branch cut from `upstream/master` + the fork docs
 re-applied, not a rebase of published `master`; that line is now merged into `master`.
 **D3** (locked 2026-12-16: deploy after gates) + **D4 = (a)** (2026-12-20: gate `master @
-85c15f0`) and **D5 = (a)** (track `61a7e16` separately) live in
-`.agents/plans/shifter-680m-upstream-merge-2026-12-16.md`; `P1-T6` and `P2-T11` PASS (isolated
-clean K16 build: exit 0, 128 SPIR-V), GPU gates `P2-T12` onward await explicit user “go”, and
-the deployed K16 engine remains `680m-prefill-perf @ d79e268`.
+85c15f0`) and **D5 = (a)** (track `61a7e16` separately) are recorded in the archived plan
+`.agents/plans/archive/shifter-680m-upstream-merge-2026-12-16.md`; `P1-T6`, `P2-T11` and the
+2026-12-20/21 K16 GPU gate window PASS (`P2-T3` PASS with a 3.5K KL caveat; `P2-T7` optional
+skipped; artifact `results/20261221-p2-gpu-window-master-85c15f0.md`), the merged tree is
+gated but **not deployed**, and the deployed K16 engine remains `680m-prefill-perf @ d79e268`.
 
 ---
 
