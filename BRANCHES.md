@@ -186,8 +186,10 @@ re-applied, not a rebase of published `master`; that line is now merged into `ma
 **D3** (locked 2026-12-16: deploy after gates) + **D4 = (a)** (2026-12-20: gate `master @
 85c15f0`) and **D5 = (a)** (track `61a7e16` separately) are recorded in the archived plan
 `.agents/plans/archive/shifter-680m-upstream-merge-2026-12-16.md`; `P1-T6`, `P2-T11` and the
-2026-12-20/21 K16 GPU gate window PASS (`P2-T3` PASS with a 3.5K KL caveat; `P2-T7` optional
-skipped; artifact `results/20261221-p2-gpu-window-master-85c15f0.md`), the merged tree is
+2026-12-20/21 K16 GPU gate window PASS (`P2-T3` PASS with a 3.5K KL caveat; optional `P2-T7`
+A/B later executed and PASS no regression; artifacts
+`results/20261221-p2-gpu-window-master-85c15f0.md` +
+`results/20261221-p2t7-pp-tg-ab-master-85c15f0.md`), the merged tree is
 gated but **not deployed**, and the deployed K16 engine remains `680m-prefill-perf @ d79e268`.
 
 ---
