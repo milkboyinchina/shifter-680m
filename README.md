@@ -254,7 +254,7 @@ the catalog. Qwen4 remains the default profile.
 ## Quick Start (Radeon 680M)
 
 Prerequisites: Linux with **Mesa RADV**, `g++` (C++20), `glslc` ≥ 1.4.x (Vulkan SDK), Python
-3.10+, **32 GB RAM total, of which 8 GB is carved out for the GPU** (≈24 GB left for Linux), and
+3.10+ with [`uv`](https://docs.astral.sh/uv/), **32 GB RAM total, of which 8 GB is carved out for the GPU** (≈24 GB left for Linux), and
 ~40 GB of fast SSD (≈17 GB weights + ≈22 GB
 engram + ≈0.9 GB vision projector). Do **not** build with `WITH_HSA=1` on RDNA2.
 
@@ -272,10 +272,8 @@ git clone https://github.com/milkboyinchina/shifter-680m.git
 cd shifter-680m
 
 export PATH="$HOME/.local/opt/vulkan-sdk/1.4.363.1/x86_64/bin:$PATH"   # glslc with integer-dot-product
-make -j"$(nproc)"
-
-python3 -m venv .venv
-.venv/bin/pip install numpy tokenizers jinja2 pillow huggingface_hub
+make -j"$(nproc)"                                    # builds build/engine + SPIR-V shaders
+uv sync
 ```
 
 `make` builds `build/engine` and compiles every SPIR-V shader, including the RDNA2

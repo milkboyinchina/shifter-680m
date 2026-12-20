@@ -33,6 +33,11 @@ Measured with `Qwen4-35B-A3B-SHI4-SQ6Head.gguf` (`~22.86 GiB` resident with 65K 
 | **Decode + lossless MTP (`K=3`), `1K` / `4K` (`ids`)** | — | **39.3 / 40.4 tok/s** (`2.65 / 2.95 tok/rnd`, `76.7% / 74.3%` accept) | `--mtp-vocab 65536`, `2.39 ms` GPU / `2.89 ms` wall (`79.7%` step-1, `52.4%` chain-2, `32.3%` chain-3) |
 | **Decode + lossless MTP (`K=3`), `1.5K` (WikiText-2) / `8K` (`ids8000`)** | — | **31.7 / 33.4 tok/s** | `2.05 / 2.15 tok/rnd` (`51.6% / 61.8%` accept) |
 
+**If prefill is well below these numbers,** compare wall time with GPU time: `build/engine --prefill --timing` prints both. Wall time far above the GPU `total` means the engram reads are the bottleneck, not the GPU. Prefill reads on the order of 100k random 136-byte rows at 8K, so the filesystem under the engram matters:
+
+- **ZFS:** keep the engram on its own dataset with `recordsize=4K` and compression off; `primarycache=metadata` keeps the 21.8 GB file out of ARC at no cost on NVMe (cold 8K prefill 916 tok/s, the same as warm; 16K gave 894). With `recordsize=1M`, every row read costs about 170 µs even from ARC; on a 780M box that cut 8K prefill from ~810 to ~300 tok/s ([#2](https://github.com/busterwood/shifter-780m/issues/2)). On OpenZFS 2.2+, `cp` block-clones the file and keeps the old record size: copy it with `dd` or another tool that rewrites the data.
+- Compressed filesystems and network storage may have the same problem (not measured): a plain local NVMe filesystem is the safe choice.
+
 ---
 
 ## Kernel and architectural breakdown
@@ -73,6 +78,7 @@ Measured with `Qwen4-35B-A3B-SHI4-SQ6Head.gguf` (`~22.86 GiB` resident with 65K 
 **Opt-in memory & speed tuning (contributed by `@MikManenti`):**
 - `ENGINE_KV_Q8=1` (#19): Q8 KV cache (`272 B` vs `512 B` per head/pos, `-47%` KV memory; `2,750 MiB` vs `4,625 MiB` virtual at 200K capacity, `100%` `argmax=OK` verify).
 - `ENGINE_DENSE_SQ=4` (or `5`, #13): Quantizes dense projections + shared experts for decode, freeing `~3 GB` on EXL3 and lifting 4K 1-tok decode on `4.17bpw` from **25.0 → 29.5 tok/s** (`+20%`) and `T=4` verify from `61.1 → 54.4 ms` (prefill stays at **1,057 tok/s**).
+  - **Tool-calling caveat (#42):** `ENGINE_DENSE_SQ` is applied only by the EXL3 loader (it is a silent no-op for SHI4/GGUF checkpoints). On some checkpoints the SQ4 dense requantization shifts the sampled distribution enough to change tool-call behavior at temperature > 0 (e.g. a no-argument tool call skipped in favour of a direct answer on EXL3 `4.17bpw`), while greedy output and perplexity look unchanged. On `4.17bpw_h5_ng8`, `ENGINE_DENSE_SQ=4` reproduced the skipped calls (11/30) with ~5% decode gain, while `ENGINE_DENSE_SQ=5` kept every call (30/30) with decode within noise. Tool-calling agents should test this flag on their checkpoint (try `5`), or leave it off if calls are missed.
 - `ENGINE_MTP_VOCAB_FILE=<path>` (#26): Custom language-ranked MTP draft shortlist (see [`docs/mtp-vocab.md`](mtp-vocab.md) and `tools/build_mtp_vocab.py`).
 
 ### EXL3 Vulkan kernel highlights

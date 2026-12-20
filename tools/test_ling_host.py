@@ -886,13 +886,25 @@ def run_cpp_loader_tests(repo_root):
 
 
 def test_serve_py_detection(repo_root):
-    with open(os.path.join(repo_root, "serve.py"), "r", encoding="utf-8") as f:
-        src = f.read()
-    assert "LING_EOS = (156895,)" in src, "LING_EOS missing in serve.py"
-    assert 'self.is_ling = (mtype == "bailing_hybrid")' in src, "bailing_hybrid detection missing in serve.py"
-    # Compile-check serve.py syntax
-    compile(src, "serve.py", "exec")
-    print("PASS [serve_py]: LING_EOS=(156895,), bailing_hybrid detection present, syntax OK")
+    gen_path = os.path.join(repo_root, "shifter_serve", "generation.py")
+    app_path = os.path.join(repo_root, "shifter_serve", "app.py")
+    eng_path = os.path.join(repo_root, "shifter_serve", "engine.py")
+    serve_path = os.path.join(repo_root, "serve.py")
+    with open(gen_path, "r", encoding="utf-8") as f:
+        gen_src = f.read()
+    with open(app_path, "r", encoding="utf-8") as f:
+        app_src = f.read()
+    with open(eng_path, "r", encoding="utf-8") as f:
+        eng_src = f.read()
+    assert "LING_EOS = (156895,)" in gen_src, "LING_EOS missing in shifter_serve/generation.py"
+    assert 'self.is_ling = (mtype == "bailing_hybrid")' in gen_src, "bailing_hybrid detection missing in shifter_serve/generation.py"
+    assert 'ap.add_argument("--chunk"' in app_src, "--chunk missing in shifter_serve/app.py"
+    assert 'cmd += ["--chunk"' in eng_src, "--chunk forwarding missing in shifter_serve/engine.py"
+    assert 'from shifter_serve.app import main' in open(serve_path, "r", encoding="utf-8").read()
+    # Compile-check the split server sources
+    for path, src in ((gen_path, gen_src), (app_path, app_src), (eng_path, eng_src), (serve_path, open(serve_path, "r", encoding="utf-8").read())):
+        compile(src, path, "exec")
+    print("PASS [serve_py]: LING_EOS=(156895,), bailing_hybrid detection, --chunk and server split present, syntax OK")
 
 
 def main():

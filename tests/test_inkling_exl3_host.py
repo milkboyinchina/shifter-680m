@@ -389,12 +389,14 @@ def test_inkling_ref_oracle(emb_tok3: np.ndarray, loop_msg_q: np.ndarray):
 
 
 def test_serve_py_detection():
-    """Verify serve.py EXL3 is_inkling / is_qwen4 / eos detection logic without starting engine."""
-    serve_src = open(os.path.join(REPO, "serve.py"), "r", encoding="utf-8").read()
+    """Verify shifter_serve EXL3 is_inkling / is_qwen4 / eos detection logic without starting engine."""
+    gen_path = os.path.join(REPO, "shifter_serve", "generation.py")
+    serve_src = open(gen_path, "r", encoding="utf-8").read()
     assert 'self.is_inkling = ("inkling2" in mtype) or ("inkling2" in text_mtype)' in serve_src
     assert 'self.eos = INKLING_EOS' in serve_src
     assert 'self.eos = QWEN_EOS' in serve_src
     assert '(0 if self.is_inkling else 3)' in serve_src
+    compile(serve_src, gen_path, "exec")
 
     # Execute the exact detection logic on Qwen4 and Inkling configs
     QWEN_EOS = (248046, 248044)
