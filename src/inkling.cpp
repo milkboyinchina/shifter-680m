@@ -54,12 +54,35 @@ struct InkTopkPush { uint64_t logits, bias, sel, wts; uint32_t E, K; float route
 struct SituPush { uint64_t gu, act; uint32_t F; float beta, lb; };
 struct MoeSumPush { uint64_t yd, wts, pos, out_; uint32_t n, K; };
 struct SoftcapPush { uint64_t x; uint32_t n; float cap; };
+struct InkExl3QuantPush {
+  uint64_t x, suh, sel, tok, out_;
+  uint32_t K, xStride, outStride, pad_;
+  float beta, lb;
+};
+struct Exl3GemvPush {
+  uint64_t trellis, a_rec, svh, out_, sel;
+  uint32_t K, N, expertStrideBytes, aStrideB, outStride, outColOff;
+};
+struct Exl3GemvBPush {
+  uint64_t trellis, a_rec, svh, out_, actExp, cntBuf, offBuf;
+  uint32_t K, N, expertStrideBytes, aStrideB, outStride, outColOff, T;
+};
+struct Exl3GemmPush {
+  uint64_t trellis, a_rec, svh, y, cnt, off, tiles;
+  uint32_t K, N, expertStrideBytes, aStrideB, yStride, yColOff;
+};
 
 constexpr uint32_t Rec = 4608;
+constexpr uint32_t InkExl3Rec = 4864; // 256-aligned; fits 16 + 2*2304 = 4624 B for RESIDUAL=1
 constexpr uint32_t A8Slots = 16;
 constexpr uint32_t AttnChunk = 128;
 constexpr uint32_t AttnGroup = 16;
 constexpr uint64_t WuBytes = 12288ull * 2048;
+
+inline bool ink_exl3_moe_res() {
+  const char *e = std::getenv("ENGINE_EXL3_MOE_RES");
+  return e && e[0] == '1';
+}
 
 std::string BT(uint32_t i) { return "blk." + std::to_string(i) + "."; }
 std::string TT(uint32_t i) { return "text.layers." + std::to_string(i) + "."; }
@@ -114,6 +137,10 @@ void Model::inkling_init(const std::filesystem::path &spv) {
     pipe_["gemm14_32_h"] = mk("gemm", sizeof(GemmPush), {14u, 32u, 1u});
     pipe_["gemm128_14"] = mk("gemm_sq128", sizeof(GemmPush), {14u, 0u});
     pipe_["gemm128_14_h"] = mk("gemm_sq128", sizeof(GemmPush), {14u, 1u});
+  } else {
+    pipe_["gemm_i8_128"] = mk("gemm_i8_rdna2", sizeof(GemmPush), {4u, 0u, Rec});
+    pipe_["gemm_i8_128_h"] = mk("gemm_i8_rdna2", sizeof(GemmPush), {4u, 1u, Rec});
+    pipe_["gemm8_32"] = mk("gemm_i8_rdna2", sizeof(GemmPush), {4u, 0u, Rec});
   }
   pipe_["rmsnorm_f32"] = mk("rmsnorm", sizeof(NormPush), {1u, 0u, 0u});
   pipe_["rmsnorm_f32_h"] = mk("rmsnorm", sizeof(NormPush), {1u, 1u, 0u});
@@ -126,6 +153,38 @@ void Model::inkling_init(const std::filesystem::path &spv) {
     pipe_["gemm_bf16_h"] = mk("gemm_bf16", sizeof(Bf16BPush), {0u, 1u});
     pipe_["gemm_f32"] = mk("gemm_bf16", sizeof(Bf16BPush), {1u, 0u});
     pipe_["gemm_f32_h"] = mk("gemm_bf16", sizeof(Bf16BPush), {1u, 1u});
+  } else {
+    pipe_["gemm_bf16"] = mk("gemm_bf16_rdna2", sizeof(Bf16BPush), {0u, 0u});
+    pipe_["gemm_bf16_h"] = mk("gemm_bf16_rdna2", sizeof(Bf16BPush), {0u, 1u});
+    pipe_["gemm_f32"] = mk("gemm_bf16_rdna2", sizeof(Bf16BPush), {1u, 0u});
+    pipe_["gemm_f32_h"] = mk("gemm_bf16_rdna2", sizeof(Bf16BPush), {1u, 1u});
+  }
+  if (ck_.is_exl3()) {
+    const uint32_t wgH = (c.hidden / 128u) * 32u;
+    const uint32_t wgF = (c.expertFf / 128u) * 32u;
+    pipe_["ink_exl3_qh_r0"] = mk("inkling_exl3_quant_rdna2", sizeof(InkExl3QuantPush), {wgH, 0u, 0u, 0u});
+    pipe_["ink_exl3_qh_r1"] = mk("inkling_exl3_quant_rdna2", sizeof(InkExl3QuantPush), {wgH, 0u, 0u, 1u});
+    pipe_["ink_exl3_qh_h_r0"] = mk("inkling_exl3_quant_rdna2", sizeof(InkExl3QuantPush), {wgH, 0u, 1u, 0u});
+    pipe_["ink_exl3_qf_situ_r0"] = mk("inkling_exl3_quant_rdna2", sizeof(InkExl3QuantPush), {wgF, 1u, 0u, 0u});
+    pipe_["ink_exl3_qf_situ_r1"] = mk("inkling_exl3_quant_rdna2", sizeof(InkExl3QuantPush), {wgF, 1u, 0u, 1u});
+    pipe_["ink_exl3_qf_situ_h_r0"] = mk("inkling_exl3_quant_rdna2", sizeof(InkExl3QuantPush), {wgF, 1u, 1u, 0u});
+    for (uint32_t b : {3u, 4u, 5u}) {
+      std::string sb = std::to_string(b);
+      uint32_t nw = (b == 5u) ? 2u : 1u;
+      pipe_["exl3_gemv_" + sb + "_r0"] = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 0u, 0u, nw});
+      pipe_["exl3_gemv_" + sb + "_r1"] = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 1u, 0u, nw});
+    }
+    for (uint32_t b : {3u, 4u}) {
+      std::string sb = std::to_string(b);
+      pipe_["exl3_gemv_b2_" + sb + "_r0"] = mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 0u, 0u, 1u});
+      pipe_["exl3_gemv_b2_" + sb + "_r1"] = mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 1u, 0u, 2u});
+      if (hasCoop) {
+        pipe_["exl3_gemm_" + sb + "_64_h"] = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 64u, 1u});
+        pipe_["exl3_gemm_" + sb + "_128_h"] = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 128u, 1u});
+      } else {
+        pipe_["exl3_gemm_" + sb + "_64_h"] = mk("exl3_gemm_rdna2", sizeof(Exl3GemmPush), {b, 64u, 1u});
+      }
+    }
   }
   pipe_["outlier_union"] = mk("outlier_union", 24);
   pipe_["outlier_gather"] = mk("outlier_gather", 40);
@@ -202,7 +261,8 @@ void Model::inkling_init(const std::filesystem::path &spv) {
   };
   sreg("x", H * 4);
   sreg("xn", H * 4);
-  sreg("a8", uint64_t(A8Slots) * Rec);
+  sreg("a8", uint64_t(A8Slots) * (ck_.is_exl3() ? InkExl3Rec : Rec));
+  if (ck_.is_exl3()) sreg("a8_u", uint64_t(A8Slots) * InkExl3Rec);
   sreg("q_in", qDim * 4);
   sreg("k_in", kvDim * 4);
   sreg("v_in", kvDim * 4);
@@ -274,10 +334,12 @@ void Model::inkling_init(const std::filesystem::path &spv) {
   io_ = gpu_.alloc_host(ioEmbedOff_ + uint64_t(opt_.chunk) * H * 4, "io");
   inkling_alloc_batch();
 
-  const auto &emb = ck_.weight("text.embed");
-  embed_ = ck_.tensor(emb.core).data;
-  embedScaleOut_ = ck_.bf16_vector(emb.outputScale);
-  embedScaleIn_ = ck_.bf16_vector(emb.inputScale);
+  if (!ck_.is_exl3()) {
+    const auto &emb = ck_.weight("text.embed");
+    embed_ = ck_.tensor(emb.core).data;
+    embedScaleOut_ = ck_.bf16_vector(emb.outputScale);
+    embedScaleIn_ = ck_.bf16_vector(emb.inputScale);
+  }
   if (!opt_.draft.empty()) {
     if (!hasCoop)
       throw sq::Error("DSpark drafting (--draft) requires VK_KHR_cooperative_matrix; "
@@ -307,7 +369,7 @@ void Model::inkling_upload_weights() {
   auto add_tensor = [&](const std::string &t) {
     if (!t.empty() && !sizes.count(t)) {
       names.push_back(t);
-      sizes[t] = m.tensor(t).size;
+      sizes[t] = m.tensor_size(t);
     }
   };
   auto add_weight = [&](const std::string &wname) {
@@ -317,15 +379,21 @@ void Model::inkling_upload_weights() {
     add_tensor(w.outputScale);
     add_tensor(w.signs);
     add_tensor(w.corrections);
-    if (!w.rotated && w.segments.size() == 1u && w.codec == sq::Codec::I8 && !w.inputScale.empty()) {
-      auto sb = m.tensor(w.inputScale);
-      const uint16_t *p16 = reinterpret_cast<const uint16_t *>(sb.data);
-      std::size_t n16 = sb.size / 2;
-      bool allOne = (n16 > 0);
-      for (std::size_t k = 0; k < n16; ++k) {
-        if (p16[k] != 0x3F80u) { allOne = false; break; }
+    add_tensor(w.suh);
+    add_tensor(w.svh);
+    if (!w.rotated && w.codec == sq::Codec::I8) {
+      if (w.inputScale.empty()) {
+        unitInScale_.insert(wname);
+      } else if (w.segments.size() == 1u) {
+        auto sb = m.tensor(w.inputScale);
+        const uint16_t *p16 = reinterpret_cast<const uint16_t *>(sb.data);
+        std::size_t n16 = sb.size / 2;
+        bool allOne = (n16 > 0);
+        for (std::size_t k = 0; k < n16; ++k) {
+          if (p16[k] != 0x3F80u) { allOne = false; break; }
+        }
+        if (allOne) unitInScale_.insert(wname);
       }
-      if (allOne) unitInScale_.insert(wname);
     }
   };
 
@@ -367,11 +435,13 @@ void Model::inkling_upload_weights() {
     for (const char *aw : {"attention.q", "attention.k", "attention.v", "attention.gate", "attention.rel",
                            "attention.output", "moe.experts.0.gate", "moe.experts.0.down"})
       add_weight(tp + aw);
+    if (m.is_exl3()) add_weight(tp + "moe.experts.0.up");
   }
 
   for (uint32_t i = 0; i < c.layers; ++i)
     for (const char *s : {"moe.experts.0.gate", "moe.experts.0.down"}) {
       const auto &w = m.weight(TT(i) + s);
+      if (w.codec == sq::Codec::EXL3) continue;
       auto map = expert_scale_rows(w);
       vk::Buffer b = gpu_.alloc(map.size() * 4, "scale map");
       gpu_.upload(b, 0, map.data(), map.size() * 4);
@@ -400,10 +470,20 @@ void Model::inkling_upload_weights() {
     const Placed &pl = weights_[n];
     if (auto it = padded.find(n); it != padded.end()) {
       gpu_.upload(arenas_[pl.arena], pl.off, it->second.data(), it->second.size());
+    } else if (const auto *sc = m.scatter(n)) {
+      uint64_t off = pl.off;
+      for (const auto &seg : *sc) {
+        gpu_.upload(arenas_[pl.arena], off, seg.data, seg.size);
+        off += seg.size;
+      }
     } else {
       auto b = m.tensor(n);
       gpu_.upload(arenas_[pl.arena], pl.off, b.data, b.size);
     }
+  }
+  if (m.is_exl3()) {
+    ck_.release_owned(names, nullptr);
+    ck_.release_exl3_page_cache();
   }
 }
 
@@ -423,7 +503,8 @@ void Model::inkling_alloc_batch() {
   breg("recd", std::max<uint64_t>(4 * B, 5 * MaxVerify) * Rec);
   breg("ucols", 3 * 4 * (4096 + 1));
   breg("wu", WuBytes);
-  breg("rece", E * B * Rec);
+  breg("rece", E * B * (ck_.is_exl3() ? InkExl3Rec : Rec));
+  if (ck_.is_exl3()) breg("rece_u", E * B * InkExl3Rec);
   breg("q_in", B * qDim * 4);
   breg("k_in", B * kvDim * 4);
   breg("v_in", B * kvDim * 4);
@@ -486,10 +567,42 @@ void Model::inkling_dense_proj(const std::string &wname, uint64_t in, uint32_t T
 
 void Model::inkling_quant_linear(const std::string &wname, uint64_t in, uint32_t T, uint64_t y,
                                  bool batchMode) {
+  const sq::Weight &w = ck_.weight(wname);
   if (!batchMode) {
+    if (w.codec == sq::Codec::I8 && unitInScale_.count(wname) > 0) {
+      gpu_.dispatch(quant_pipe(uint32_t(w.k)),
+                    QuantPush{in, 0, 0, 0, 0, 0, scratch_.address + off_["a8"],
+                              uint32_t(w.k), uint32_t(w.k), 0, 0, Rec},
+                    1);
+      gpu_.barrier();
+      GemvI8Push gp{addr(w.core), scratch_.address + off_["a8"], addr(w.outputScale), y, 0,
+                    uint32_t(w.k), uint32_t(w.n), 0, 0};
+      gpu_.dispatch(pipe_["gemv_i8"], gp, uint32_t((w.n + 3) / 4));
+      return;
+    }
     record_linear(wname, in, y, 0);
+  } else if (!gpu_.info().cooperativeMatrix && w.codec == sq::Codec::I8) {
+    const uint64_t BA = batch_.address;
+    const uint64_t recs = BA + boff_["recd"];
+    const uint64_t ucols = BA + boff_["ucols"];
+    const uint64_t wu = BA + boff_["wu"];
+    const uint64_t signs = w.rotated ? addr(w.signs) : 0;
+    const uint64_t scIn = w.inputScale.empty() ? 0ull : addr(w.inputScale);
+    gpu_.dispatch(quant_pipe(uint32_t(w.k)),
+                  QuantPush{in, signs, scIn, 0, 0, 0, recs, uint32_t(w.k), uint32_t(w.k), 0, 0, Rec}, T);
+    gpu_.barrier();
+    struct { uint64_t a8, ucols; uint32_t T, K; } un{recs, ucols, T, uint32_t(w.k)};
+    gpu_.dispatch(pipe_["outlier_union"], un, 1);
+    gpu_.barrier();
+    struct { uint64_t w, ucols, wu; uint32_t K, row0, rows; } ga{addr(w.core), ucols, wu, uint32_t(w.k), 0u, uint32_t(w.n)};
+    gpu_.dispatch(pipe_["outlier_gather"], ga, uint32_t((w.n + 31) / 32), uint32_t(w.k / 32));
+    gpu_.barrier();
+    GemmPush g{addr(w.core), recs, addr(w.outputScale), y, 0, 0, wu, 0,
+               uint32_t(w.k), uint32_t(w.n), 0, 0, T, uint32_t(w.n), 0, uint32_t(w.n), 0};
+    gpu_.dispatch(pipe_["gemm_i8_128"], g, uint32_t((w.n + 127) / 128), (T + 63) / 64, 1);
+    gpu_.barrier();
   } else {
-    batch_linear(wname, in, T, y, uint32_t(ck_.weight(wname).n));
+    batch_linear(wname, in, T, y, uint32_t(w.n));
     // batch_linear reuses scratch regions (recd, ucols, wu); isolate back-to-back calls.
     gpu_.barrier();
   }
@@ -576,12 +689,13 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
       gpu_.barrier();
     } else {
       mp.out_[0] = S("mix_out");
-      const char *mPipe = (Q == 1u) ? (fp16Batch ? "inkling_mix_1_h" : "inkling_mix_1")
-                        : (Q == 3u) ? (fp16Batch ? "inkling_mix_3_h" : "inkling_mix_3")
+      const bool mixCtrlFp16 = fp16Batch && gpu_.info().cooperativeMatrix;
+      const char *mPipe = (Q == 1u) ? (mixCtrlFp16 ? "inkling_mix_1_h" : "inkling_mix_1")
+                        : (Q == 3u) ? (mixCtrlFp16 ? "inkling_mix_3_h" : "inkling_mix_3")
                                     : "inkling_mix";
       gpu_.dispatch(pipe_[mPipe], mp, T);
       gpu_.barrier();
-      uint64_t mixRow = fp16Batch ? (rowBytes / 2u) : rowBytes;
+      uint64_t mixRow = mixCtrlFp16 ? (rowBytes / 2u) : rowBytes;
       qIn = S("mix_out");
       kIn = isSwa ? S("mix_out") : (S("mix_out") + mixRow);
       vIn = isSwa ? S("mix_out") : (S("mix_out") + 2u * mixRow);
@@ -646,7 +760,7 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
 
   // 3. Attention input RMSNorms (skipped when fused into Step 1 inkling_mix_*_norm).
   if (!attnNormFused) {
-    const bool ctrlOutFp16 = (msgAddr != 0 && fp16Batch);
+    const bool ctrlOutFp16 = (msgAddr != 0 && fp16Batch && gpu_.info().cooperativeMatrix);
     const auto &normPipe = pipe_[ctrlOutFp16 ? (fp16AttnIn ? "rmsnorm_f32_hh" : "rmsnorm_f32_h")
                                              : (fp16AttnIn ? "rmsnorm_f32_oh" : "rmsnorm_f32")];
     if (isSwa) {
@@ -676,10 +790,11 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
   // 4. Q, K, V, Gate, Rel projections + dynamic conv taps + sinks.
   auto rec_i8_verify_quant = [&](const sq::Weight &lw, uint64_t in, uint32_t slotBase) {
     const uint64_t signs = lw.rotated ? addr(lw.signs) : 0;
+    const uint64_t scIn = lw.inputScale.empty() ? 0ull : addr(lw.inputScale);
     for (uint32_t s = 0; s < lw.segments.size(); ++s) {
       uint64_t dst = S("recd") + uint64_t(slotBase + s) * MaxVerify * Rec;
       gpu_.dispatch(quant_pipe(uint32_t(lw.k)),
-                    QuantPush{in, signs, addr(lw.inputScale), 0, 0, 0, dst,
+                    QuantPush{in, signs, scIn, 0, 0, 0, dst,
                               uint32_t(lw.k), uint32_t(lw.k), lw.segments[s].scaleIndex, 0, Rec},
                     T);
     }
@@ -793,6 +908,7 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
       }
       gpu_.barrier();
       const bool use128 = (T >= 128u);
+      const bool hasCoop = gpu_.info().cooperativeMatrix;
       fp16AttnPipe = use128 && useFa;
       for (uint32_t j = 0; j < 5u; ++j) {
         const sq::Weight &lw = ck_.weight(lins[j].w);
@@ -801,7 +917,8 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
                    T, uint32_t(lw.n), 0, uint32_t(lw.n), 0};
         if (use128) {
           bool outH = fp16AttnPipe && (j < 4u); // q_in, k_in, v_in, g_in in FP16
-          gpu_.dispatch(pipe_[outH ? "gemm_i8_128_h" : "gemm_i8_128"], g, uint32_t((lw.n + 127) / 128), (T + 127) / 128, 1);
+          uint32_t gy = hasCoop ? ((T + 127) / 128) : ((T + 63) / 64);
+          gpu_.dispatch(pipe_[outH ? "gemm_i8_128_h" : "gemm_i8_128"], g, uint32_t((lw.n + 127) / 128), gy, 1);
         } else {
           gpu_.dispatch(pipe_["gemm8_32"], g, uint32_t((lw.n + 127) / 128), (T + 63) / 64, 1);
         }
@@ -992,7 +1109,8 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
       mp.normW[0] = addr(bp + "ffn_norm.weight");
       gpu_.dispatch(pipe_[fp16Batch ? "inkling_mix_1_norm_h" : "inkling_mix_1_norm"], mp, T);
     } else {
-      gpu_.dispatch(pipe_[fp16Batch ? "inkling_mix_1_h" : "inkling_mix_1"], mp, T);
+      const bool mixCtrlFp16 = fp16Batch && gpu_.info().cooperativeMatrix;
+      gpu_.dispatch(pipe_[mixCtrlFp16 ? "inkling_mix_1_h" : "inkling_mix_1"], mp, T);
     }
     gpu_.barrier();
   }
@@ -1027,7 +1145,9 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
   }
   stamp("ctrl");
   if (msgAddr != 0) {
-    gpu_.dispatch(pipe_[fp16Batch ? "rmsnorm_f32_hh" : "rmsnorm_f32"],
+    const char *fnPipe = (fp16Batch && gpu_.info().cooperativeMatrix) ? "rmsnorm_f32_hh"
+                       : fp16Batch ? "rmsnorm_f32_oh" : "rmsnorm_f32";
+    gpu_.dispatch(pipe_[fnPipe],
                   NormPush{ffnIn, addr(bp + "ffn_norm.weight"), S("xn"), 0, H, 0u, c.eps}, T);
     gpu_.barrier();
   }
@@ -1045,8 +1165,88 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
   gpu_.barrier();
   stamp("router");
 
-  // 11. Routed MoE experts (SHI4 H128 + fused SiTU).
-  if (!batchMode) {
+  // 11. Routed MoE experts (EXL3 or SHI4 H128 + fused SiTU).
+  if (gw.codec == sq::Codec::EXL3) {
+    const sq::Weight &uw = ck_.weight(tp + "moe.experts.0.up");
+    const uint32_t gStrideB = uint32_t(uint64_t(H) * F * gw.exl3Bits / 8u);
+    const uint32_t uStrideB = uint32_t(uint64_t(H) * F * uw.exl3Bits / 8u);
+    const uint32_t dStrideB = uint32_t(uint64_t(F) * H * dw.exl3Bits / 8u);
+    if (!batchMode) {
+      const bool mr = ink_exl3_moe_res();
+      const std::string qH = mr ? "ink_exl3_qh_r1" : "ink_exl3_qh_r0";
+      const std::string qF = mr ? "ink_exl3_qf_situ_r1" : "ink_exl3_qf_situ_r0";
+      const std::string gPipe = "exl3_gemv_" + std::to_string(gw.exl3Bits) + (mr ? "_r1" : "_r0");
+      const std::string uPipe = "exl3_gemv_" + std::to_string(uw.exl3Bits) + (mr ? "_r1" : "_r0");
+      const std::string dPipe = "exl3_gemv_" + std::to_string(dw.exl3Bits) + (mr ? "_r1" : "_r0");
+      gpu_.dispatch(pipe_[qH], InkExl3QuantPush{S("xn"), addr(gw.suh), S("sel"), 0, S("a8"), H, 0, InkExl3Rec, 0, 0.0f, 0.0f}, E);
+      gpu_.dispatch(pipe_[qH], InkExl3QuantPush{S("xn"), addr(uw.suh), S("sel"), 0, S("a8_u"), H, 0, InkExl3Rec, 0, 0.0f, 0.0f}, E);
+      gpu_.barrier();
+      stamp("moe.quant1");
+      gpu_.dispatch(pipe_.at(gPipe), Exl3GemvPush{addr(gw.core), S("a8"), addr(gw.svh), S("gu"), S("sel"), H, F, gStrideB, InkExl3Rec, 2u * F, 0u}, F / 128u, E);
+      gpu_.dispatch(pipe_.at(uPipe), Exl3GemvPush{addr(uw.core), S("a8_u"), addr(uw.svh), S("gu"), S("sel"), H, F, uStrideB, InkExl3Rec, 2u * F, F}, F / 128u, E);
+      gpu_.barrier();
+      stamp("moe.gateup");
+      gpu_.dispatch(pipe_[qF], InkExl3QuantPush{S("gu"), addr(dw.suh), S("sel"), 0, S("a8"), F, 2u * F, InkExl3Rec, 0, c.situBeta, c.situLinearBeta}, E);
+      gpu_.barrier();
+      stamp("moe.quant2");
+      gpu_.dispatch(pipe_.at(dPipe), Exl3GemvPush{addr(dw.core), S("a8"), addr(dw.svh), S("yd"), S("sel"), F, H, dStrideB, InkExl3Rec, H, 0u}, H / 128u, E);
+      gpu_.barrier();
+      stamp("moe.down");
+      gpu_.dispatch(pipe_["inkling_moe_sum"], MoeSumPush{S("yd"), S("wts"), 0, S("tmp"), H, E}, (H / 4 + 255) / 256, 1);
+    } else if (verifyMode) {
+      const bool mr = ink_exl3_moe_res();
+      const std::string qH = mr ? "ink_exl3_qh_r1" : "ink_exl3_qh_r0";
+      const std::string qF = mr ? "ink_exl3_qf_situ_r1" : "ink_exl3_qf_situ_r0";
+      const std::string gPipe = "exl3_gemv_b2_" + std::to_string(gw.exl3Bits) + (mr ? "_r1" : "_r0");
+      const std::string uPipe = "exl3_gemv_b2_" + std::to_string(uw.exl3Bits) + (mr ? "_r1" : "_r0");
+      const std::string dPipe = "exl3_gemv_b2_" + std::to_string(dw.exl3Bits) + (mr ? "_r1" : "_r0");
+      GroupSmallPush gr{S("sel"), S("cnt"), S("off"), S("rtok"), S("rexp"), S("pos"), S("actExp"), S("ind"),
+                        T, E, c.experts, F / 128u, H / 128u};
+      gpu_.dispatch(pipe_["group_small"], gr, 1);
+      gpu_.barrier();
+      gpu_.dispatch(pipe_[qH], InkExl3QuantPush{S("xn"), addr(gw.suh), S("rexp"), S("rtok"), S("rece"), H, H, InkExl3Rec, 0, 0.0f, 0.0f}, T * E);
+      gpu_.dispatch(pipe_[qH], InkExl3QuantPush{S("xn"), addr(uw.suh), S("rexp"), S("rtok"), S("rece_u"), H, H, InkExl3Rec, 0, 0.0f, 0.0f}, T * E);
+      gpu_.barrier();
+      stamp("moe.quant1");
+      gpu_.dispatch_indirect(pipe_.at(gPipe), Exl3GemvBPush{addr(gw.core), S("rece"), addr(gw.svh), S("gu"), S("actExp"), S("cnt"), S("off"), H, F, gStrideB, InkExl3Rec, 2u * F, 0u, T}, buf, bufOff("ind"));
+      gpu_.dispatch_indirect(pipe_.at(uPipe), Exl3GemvBPush{addr(uw.core), S("rece_u"), addr(uw.svh), S("gu"), S("actExp"), S("cnt"), S("off"), H, F, uStrideB, InkExl3Rec, 2u * F, F, T}, buf, bufOff("ind"));
+      gpu_.barrier();
+      stamp("moe.gateup");
+      gpu_.dispatch(pipe_[qF], InkExl3QuantPush{S("gu"), addr(dw.suh), S("rexp"), 0, S("rece"), F, 2u * F, InkExl3Rec, 0, c.situBeta, c.situLinearBeta}, T * E);
+      gpu_.barrier();
+      stamp("moe.quant2");
+      gpu_.dispatch_indirect(pipe_.at(dPipe), Exl3GemvBPush{addr(dw.core), S("rece"), addr(dw.svh), S("yd"), S("actExp"), S("cnt"), S("off"), F, H, dStrideB, InkExl3Rec, H, 0u, T}, buf, bufOff("ind") + 12);
+      gpu_.barrier();
+      stamp("moe.down");
+      gpu_.dispatch(pipe_["inkling_moe_sum"], MoeSumPush{S("yd"), S("wts"), S("pos"), S("tmp"), H, E}, (H / 4 + 255) / 256, T);
+    } else {
+      const bool use128 = gpu_.info().cooperativeMatrix && T >= 1536u;
+      const uint32_t moeTm = use128 ? 128u : 64u;
+      GroupPush gr{S("sel"), S("cnt"), S("off"), S("rtok"), S("rexp"), S("pos"), S("ind"), S("tiles"),
+                   T, E, c.experts, (F + 127u) / 128u, (H + 127u) / 128u, moeTm};
+      gpu_.dispatch(pipe_["group"], gr, 1);
+      gpu_.barrier();
+      const char *qH = fp16Batch ? "ink_exl3_qh_h_r0" : "ink_exl3_qh_r0";
+      gpu_.dispatch(pipe_[qH], InkExl3QuantPush{S("xn"), addr(gw.suh), S("rexp"), S("rtok"), S("rece"), H, H, InkExl3Rec, 0, 0.0f, 0.0f}, T * E);
+      gpu_.dispatch(pipe_[qH], InkExl3QuantPush{S("xn"), addr(uw.suh), S("rexp"), S("rtok"), S("rece_u"), H, H, InkExl3Rec, 0, 0.0f, 0.0f}, T * E);
+      gpu_.barrier();
+      stamp("moe.quant1");
+      const std::string gmG = "exl3_gemm_" + std::to_string(gw.exl3Bits) + (use128 ? "_128_h" : "_64_h");
+      const std::string gmU = "exl3_gemm_" + std::to_string(uw.exl3Bits) + (use128 ? "_128_h" : "_64_h");
+      const std::string gmD = "exl3_gemm_" + std::to_string(dw.exl3Bits) + (use128 ? "_128_h" : "_64_h");
+      gpu_.dispatch_indirect(pipe_.at(gmG), Exl3GemmPush{addr(gw.core), S("rece"), addr(gw.svh), S("gu"), S("cnt"), S("off"), S("tiles"), H, F, gStrideB, InkExl3Rec, 2u * F, 0u}, batch_, boff_["ind"]);
+      gpu_.dispatch_indirect(pipe_.at(gmU), Exl3GemmPush{addr(uw.core), S("rece_u"), addr(uw.svh), S("gu"), S("cnt"), S("off"), S("tiles"), H, F, uStrideB, InkExl3Rec, 2u * F, F}, batch_, boff_["ind"]);
+      gpu_.barrier();
+      stamp("moe.gateup");
+      gpu_.dispatch(pipe_["ink_exl3_qf_situ_h_r0"], InkExl3QuantPush{S("gu"), addr(dw.suh), S("rexp"), 0, S("rece"), F, 2u * F, InkExl3Rec, 0, c.situBeta, c.situLinearBeta}, T * E);
+      gpu_.barrier();
+      stamp("moe.quant2");
+      gpu_.dispatch_indirect(pipe_.at(gmD), Exl3GemmPush{addr(dw.core), S("rece"), addr(dw.svh), S("yd"), S("cnt"), S("off"), S("tiles"), F, H, dStrideB, InkExl3Rec, H, 0u}, batch_, boff_["ind"] + 12);
+      gpu_.barrier();
+      stamp("moe.down");
+      gpu_.dispatch(pipe_["inkling_moe_sum_hh"], MoeSumPush{S("yd"), S("wts"), S("pos"), S("tmp"), H, E}, (H / 4 + 255) / 256, T);
+    }
+  } else if (!batchMode) {
     auto inkling_expert_gemv = [&](const sq::Weight &w, uint64_t a8, uint64_t out, uint32_t outStride) {
       const uint32_t rows = uint32_t(w.n / c.experts);
       uint32_t lanes = 32u;
@@ -1175,13 +1375,26 @@ void Model::inkling_head(uint64_t xAddr, const std::vector<uint64_t> &blocks, ui
   }
 
   const sq::Weight &hw = ck_.weight("lm_head");
-  uint64_t lmScaleIn = unitInScale_.count("lm_head") ? 0ull : addr(hw.inputScale);
-  record_quant(R("xn"), 0, lmScaleIn, 0, H, 0, 0, 0, 1);
-  gpu_.barrier();
   uint32_t headRows = c.unpaddedVocab ? c.unpaddedVocab : c.vocab;
-  GemvI8Push hd{addr(hw.core), R("a8"), addr(hw.outputScale), outLogits, 0, H, headRows, 0, 0};
-  gpu_.dispatch(pipe_["gemv_i8"], hd, (headRows + 3) / 4);
-  gpu_.barrier();
+  if (hw.codec == sq::Codec::EXL3) {
+    uint32_t headGroups = (headRows + 127u) / 128u;
+    if (headGroups * 128u > c.vocab || headGroups * 128u > hw.n)
+      throw sq::Error("inkling EXL3 lm_head: padded 128-row groups exceed vocab_size or weight N");
+    gpu_.dispatch(pipe_["ink_exl3_qh_r1"],
+                  InkExl3QuantPush{R("xn"), addr(hw.suh), 0, 0, R("a8"), H, H, InkExl3Rec, 0, 0.0f, 0.0f}, 1);
+    gpu_.barrier();
+    const std::string sb = std::to_string(hw.exl3Bits);
+    Exl3GemvPush hd{addr(hw.core), R("a8"), addr(hw.svh), outLogits, 0, H, uint32_t(hw.n), 0u, InkExl3Rec, c.vocab, 0u};
+    gpu_.dispatch(pipe_.at("exl3_gemv_" + sb + "_r1"), hd, headGroups, 1u);
+    gpu_.barrier();
+  } else {
+    uint64_t lmScaleIn = unitInScale_.count("lm_head") ? 0ull : addr(hw.inputScale);
+    record_quant(R("xn"), 0, lmScaleIn, 0, H, 0, 0, 0, 1);
+    gpu_.barrier();
+    GemvI8Push hd{addr(hw.core), R("a8"), addr(hw.outputScale), outLogits, 0, H, headRows, 0, 0};
+    gpu_.dispatch(pipe_["gemv_i8"], hd, (headRows + 3) / 4);
+    gpu_.barrier();
+  }
   if (c.logitSoftcap > 0.0f) {
     gpu_.dispatch(pipe_["inkling_softcap"], SoftcapPush{outLogits, headRows, c.logitSoftcap},
                   (headRows + 255) / 256);
@@ -1319,7 +1532,7 @@ void Model::inkling_prefill(const std::vector<uint32_t> &ids) {
   const uint32_t H = c.hidden;
   if (pos_ + ids.size() > opt_.capacity) throw sq::Error("context capacity exhausted");
   ensure_kv(pos_ + uint32_t(ids.size()));
-  if (ids.size() == 1 || !gpu_.info().cooperativeMatrix || std::getenv("ENGINE_SERIAL_PREFILL")) {
+  if (ids.size() == 1 || (!gpu_.info().cooperativeMatrix && !ck_.is_exl3()) || std::getenv("ENGINE_SERIAL_PREFILL")) {
     for (std::size_t i = 0; i < ids.size(); ++i) inkling_step(ids[i], -1);
     return;
   }
@@ -1407,7 +1620,7 @@ void Model::inkling_prefill(const std::vector<uint32_t> &ids) {
           mp.Q = 4u;
           mp.H = H;
           mp.eps = c.eps;
-          gpu_.dispatch(pipe_[Tn >= 16u ? "inkling_mix_4_h" : "inkling_mix_4"], mp, Tn);
+          gpu_.dispatch(pipe_[(Tn >= 16u && gpu_.info().cooperativeMatrix) ? "inkling_mix_4_h" : "inkling_mix_4"], mp, Tn);
           msgAddr = B("gu");
         }
         inkling_layer(slot, ip, Tn, pos_, B("x"), blocks, msgAddr, true, smallBatch);
@@ -1492,14 +1705,27 @@ void Model::inkling_head_batch(uint32_t T, uint64_t xAddr, const std::vector<uin
     gpu_.copy(batch_, boff_["xn"], specTaps_, tap48Addr - specTaps_.address, uint64_t(T) * H * 4);
 
   const sq::Weight &hw = ck_.weight("lm_head");
-  uint64_t lmScaleIn = unitInScale_.count("lm_head") ? 0ull : addr(hw.inputScale);
-  gpu_.dispatch(quant_pipe(H),
-                QuantPush{B("xn"), 0, lmScaleIn, 0, 0, 0, B("recd"), H, H, 0, 0, Rec}, T);
-  gpu_.barrier();
   uint32_t headRows = c.unpaddedVocab ? c.unpaddedVocab : c.vocab;
-  GemvI8BPush hd{addr(hw.core), B("recd"), addr(hw.outputScale), outLogits, H, headRows, Rec, c.vocab};
-  gpu_.dispatch(pipe_.at("gemv_i8_b" + std::to_string(T)), hd, (headRows + 3) / 4);
-  gpu_.barrier();
+  if (hw.codec == sq::Codec::EXL3) {
+    uint32_t headGroups = (headRows + 127u) / 128u;
+    if (headGroups * 128u > c.vocab || headGroups * 128u > hw.n)
+      throw sq::Error("inkling EXL3 lm_head: padded 128-row groups exceed vocab_size or weight N");
+    gpu_.dispatch(pipe_["ink_exl3_qh_r1"],
+                  InkExl3QuantPush{B("xn"), addr(hw.suh), 0, 0, B("recd"), H, H, InkExl3Rec, 0, 0.0f, 0.0f}, T);
+    gpu_.barrier();
+    const std::string sb = std::to_string(hw.exl3Bits);
+    Exl3GemvPush hd{addr(hw.core), B("recd"), addr(hw.svh), outLogits, 0, H, uint32_t(hw.n), 0u, InkExl3Rec, c.vocab, 0u};
+    gpu_.dispatch(pipe_.at("exl3_gemv_" + sb + "_r1"), hd, headGroups, T);
+    gpu_.barrier();
+  } else {
+    uint64_t lmScaleIn = unitInScale_.count("lm_head") ? 0ull : addr(hw.inputScale);
+    gpu_.dispatch(quant_pipe(H),
+                  QuantPush{B("xn"), 0, lmScaleIn, 0, 0, 0, B("recd"), H, H, 0, 0, Rec}, T);
+    gpu_.barrier();
+    GemvI8BPush hd{addr(hw.core), B("recd"), addr(hw.outputScale), outLogits, H, headRows, Rec, c.vocab};
+    gpu_.dispatch(pipe_.at("gemv_i8_b" + std::to_string(T)), hd, (headRows + 3) / 4);
+    gpu_.barrier();
+  }
   if (c.logitSoftcap > 0.0f) {
     for (uint32_t t = 0; t < T; ++t)
       gpu_.dispatch(pipe_["inkling_softcap"],

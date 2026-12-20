@@ -126,6 +126,8 @@ private:
   void parse_map(const std::string &json);
   void load_exl3_dir(const std::filesystem::path &dir);
   void load_exl3_ling_dir(const std::filesystem::path &dir);
+  void load_exl3_inkling(const std::filesystem::path &dir, const void *cfgJson,
+                         const void *tcJson, const void *idxJson, int64_t tStartNs);
 
   struct MappedFile {
     int fd = -1;

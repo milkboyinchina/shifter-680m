@@ -163,10 +163,12 @@ class Engine:
 
     def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, eos=QWEN_EOS,
                  session_slots=0, session_max_tokens=32768, stall_timeout=0.0,
-                 preempt=False, preempt_chunk=FEED_CHUNK):
+                 preempt=False, preempt_chunk=FEED_CHUNK, chunk=None):
         self.preempt = bool(preempt)  # --preempt: a newer foreground request stops the one in flight
         self.preempt_chunk = max(1, int(preempt_chunk))  # --preempt-chunk: tokens per feed call while preempting
         cmd = [engine, "--model", model, "--serve", "--capacity", str(capacity)]
+        if chunk is not None:
+            cmd += ["--chunk", str(int(chunk))]
         if draft:
             cmd += ["--draft", draft]
         if engram:
@@ -1427,14 +1429,25 @@ class Model:
             with open(os.path.join(args.model, "config.json"), "r", encoding="utf-8") as f:
                 cfg = json.load(f)
             mtype = str(cfg.get("model_type", "")).lower()
-            self.is_inkling = False
-            self.is_qwen4 = ("qwen4" in mtype)
+            text_mtype = str((cfg.get("text_config") or {}).get("model_type", "")).lower()
+            self.is_inkling = ("inkling2" in mtype) or ("inkling2" in text_mtype)
+            self.is_qwen4 = ("qwen4" in mtype) or ("qwen4" in text_mtype)
             self.is_ling = (mtype == "bailing_hybrid")
-            if self.is_ling:
+            if self.is_inkling:
+                self.eos = INKLING_EOS
+            elif self.is_qwen4:
+                self.eos = QWEN_EOS
+            elif self.is_ling:
                 eos_cfg = cfg.get("eos_token_id", LING_EOS[0])
                 self.eos = tuple(eos_cfg) if isinstance(eos_cfg, (list, tuple)) else (int(eos_cfg),)
             else:
-                self.eos = QWEN_EOS
+                eos_cfg = cfg.get("eos_token_id")
+                if isinstance(eos_cfg, int):
+                    self.eos = (eos_cfg,)
+                elif isinstance(eos_cfg, list) and eos_cfg and all(isinstance(x, int) for x in eos_cfg):
+                    self.eos = tuple(eos_cfg)
+                else:
+                    self.eos = QWEN_EOS
             from tokenizers import Tokenizer
             tok_path = os.path.join(args.model, "tokenizer.json")
             if not os.path.isfile(tok_path):
@@ -1480,7 +1493,7 @@ class Model:
             raise ValueError("--reasoning-budget requires a Qwen4 model")
         self.default_thinking = False if args.no_thinking else None
         self.preserve_thinking = not args.no_preserve_thinking
-        spec_k = (7 if args.draft else 3) if args.spec_k is None else args.spec_k
+        spec_k = (7 if args.draft else (0 if self.is_inkling else 3)) if args.spec_k is None else args.spec_k
         mtp_vocab = (0 if args.draft else 65536) if args.mtp_vocab is None else args.mtp_vocab
         mmproj = (args.mmproj or "").strip()
         if mmproj.lower() in ("none", "off", "false"):
@@ -1514,7 +1527,8 @@ class Model:
                              session_slots=args.session_slots, session_max_tokens=args.session_max_tokens,
                              stall_timeout=args.worker_stall_timeout,
                              preempt=getattr(args, "preempt", False),
-                             preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK))
+                             preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK),
+                             chunk=getattr(args, "chunk", None))
         self._bg_state_lock = threading.Lock()
         self._bg_event = threading.Event()
         self._bg_stop = False
@@ -2705,6 +2719,8 @@ def main():
                          "at ~650 tok/s), while each extra feed call costs ~5-10%% prefill throughput "
                          "on iGPUs; prefer a larger N (e.g. 8192) when long prefills are much more "
                          "common than cancels")
+    ap.add_argument("--chunk", type=int, default=None,
+                    help="Override engine prefill chunk size (--chunk forwarded to engine; default: engine default)")
     ap.add_argument("--spec-k", type=int, default=None,
                     help="Speculative draft tokens per step (0 to disable; defaults to 7 with --draft, else 3; "
                          "Ling DFlash supports 1..15)")
