@@ -10,7 +10,7 @@ A hardware-generic guide to building, installing, configuring, and running `shif
 - **GPU & Driver:** AMD Radeon 680M (or compatible RDNA2 APU/GPU) on Linux with **Mesa RADV** (`Vulkan ≥ 1.3`, tested with Mesa `26.0.8` / Vulkan `1.4.335`).
 - **Compiler:** `g++` (C++20) and `make`.
 - **Shader Compiler (`glslc`):** Requires `glslc` supporting `GL_EXT_integer_dot_product` (Vulkan SDK `≥ 1.4.x`, e.g. `1.4.363.1`). Older distro packages such as `glslc 2023.8` will fail to compile the integer dot-product shaders.
-- **Python (for `serve.py`):** Python 3.10+ with a virtual environment containing `numpy`, `tokenizers`, `jinja2`, `pillow`, and `huggingface_hub`.
+- **Python (for `serve.py`):** Python 3.10+ with [`uv`](https://docs.astral.sh/uv/). Run `uv sync` to create `.venv/` with the pinned dependencies (`numpy`, `tokenizers<1`, `jinja2`, `pillow`, `huggingface_hub`).
 - **Do NOT enable `WITH_HSA=1`:** The optional HIP/HSA build path hardcodes `gfx1103` (RDNA3). Always use the default pure-Vulkan `make` build on RDNA2.
 
 ### Build from Source
@@ -25,8 +25,7 @@ This produces `build/engine` and compiles all SPIR-V shaders into `build/spv/` (
 
 ### Python Environment (for OpenAI-Compatible Server)
 ```bash
-python3 -m venv .venv
-.venv/bin/pip install numpy tokenizers jinja2 pillow huggingface_hub
+uv sync
 ```
 
 ---

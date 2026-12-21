@@ -14,7 +14,10 @@ commit `33bc2bd`). The fork has since merged the upstream engine plus its model-
 (Inkling-2-Mini, Ling-3.0-tiny, Ling DFlash/perf) into its own `master`, published at
 **`85c15f0`** (2026-12-20); local `master` has unpushed docs commit(s) on top. Upstream `master`
 has meanwhile advanced to **`61a7e16`** (32 commits, Python-serving/docs only; 0 `src/`/shader
-changes). See §3 for the current relationship.
+changes). Local validation branch **`merge/upstream-61a7e16 @ 91b37b5`** (from `master @
+b00a4ae`) merges `61a7e16`, resolves `README.md` + `serve.py` conflicts, ports the 9 local
+hooks into `shifter_serve/`, and passed host + K16 smoke on 2026-12-21 (not merged, pushed, or
+deployed). See §3 for the current relationship.
 
 ---
 
@@ -77,7 +80,10 @@ adopt one at a time:
 #40 `max_tokens` `e2f56d2`, #41 `94c6db4`, #42 `20561e2`/`61a7e16`. **No `src/` or shader
 changes** in that range; conflicts with local `master` are only `README.md` and `serve.py`
 (`P1-T6` assessment: `results/20261220-p1t6-upstream-drift-assessment.md`). Deferred by
-`D5 = (a)` to a separate follow-up plan.
+`D5 = (a)` to a separate follow-up plan; resolved on local validation branch
+**`merge/upstream-61a7e16 @ 91b37b5`** (host + K16 smoke PASS 2026-12-21; not merged into
+`master`, not pushed, not deployed). Plan archived at
+`.agents/plans/archive/shifter-680m-upstream-61a7e16-merge-2026-12-20.md`.
 
 What this means for the 680M:
 
@@ -119,6 +125,7 @@ Default branch: **`master`**.
 | `model-expand/ling-perf` | `134b917` | **local only**, merged into `master` 2026-12-20; checked out in `.worktrees/shifter-680m-ling` |
 | `680m-prefill-rdna2` | `c00eafb` | **local only** (never pushed) |
 | `sync/upstream-2026-12-16` | `5a9f638` | **local only**; upstream-tracking line, now an ancestor of `master` |
+| `merge/upstream-61a7e16` | `91b37b5` | **local only**; validated follow-up merge of upstream `61a7e16` (K3 smoke PASS 2026-12-21); not merged/pushed/deployed |
 
 ---
 
@@ -173,6 +180,7 @@ chain below is still linear up to the docs tail; the newer branches are listed i
 | `model-expand/ling-dflash` | `fdf8826` | — (**local only**) | 71 | 51 | Ling DFlash speculative decoding; **parked** (`K=0` fastest). Merged into `master` 2026-12-20. |
 | `model-expand/ling-perf` | `134b917` | — (**local only**) | 73 | 49 | Ling perf (shared-KV MLA + native 4-bit EXL3 dense). Merged into `master` 2026-12-20; checked out in `.worktrees/shifter-680m-ling`. |
 | `sync/upstream-2026-12-16` | `5a9f638` | — (**local only**) | 64 | 58 | `upstream/master @ 33bc2bd` + one docs commit (27 files, docs-only diff). **Now an ancestor of `master`** through the model-expansion branches; not a separate deploy candidate. |
+| `merge/upstream-61a7e16` | `91b37b5` | — (**local only**) | 160 | 0 | Follow-up D5 merge of `upstream/master @ 61a7e16` on `master @ b00a4ae` (38 ahead of `origin/master`): `serve.py` → `shifter_serve/` with 9 local hooks preserved, `README.md` resolved, `SERVING.md` auto-merged. Host + K16 K3 smoke PASS 2026-12-21; **not merged/pushed/deployed**. |
 
 "Ahead of `27a9eda`" = `git rev-list --count 27a9eda..<branch>`; "behind" is measured against
 the **published** `origin/master` so local branches do not make the table churn.
@@ -191,6 +199,11 @@ A/B later executed and PASS no regression; artifacts
 `results/20261221-p2-gpu-window-master-85c15f0.md` +
 `results/20261221-p2t7-pp-tg-ab-master-85c15f0.md`), the merged tree is
 gated but **not deployed**, and the deployed K16 engine remains `680m-prefill-perf @ d79e268`.
+**D5 follow-up (`merge/upstream-61a7e16 @ 91b37b5`):** host verification + K3 K16 window
+PASS 2026-12-21 (isolated build 128 SPIR-V, Qwen4 text/vision + Inkling + Ling smoke;
+smoke only, no benchmark); production restored unchanged; branch remains local-only and
+**not merged/pushed/deployed**. Plan archived:
+`.agents/plans/archive/shifter-680m-upstream-61a7e16-merge-2026-12-20.md`.
 
 ---
 

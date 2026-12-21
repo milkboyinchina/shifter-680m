@@ -2,6 +2,8 @@
 
 Reference guide for `serve.py` (OpenAI-compatible HTTP server) and `build/engine` (standalone Vulkan CLI). For installation and quick-start model downloads, see [`README.md`](README.md).
 
+On the validated local `merge/upstream-61a7e16 @ 91b37b5` branch, `serve.py` is a thin launcher for the `shifter_serve/` package (`app`, `engine`, `generation`, `http_api`, `output`, `paths`, `prompt`), with the fork's Ling/Inkling/Qwen4 detection, EOS defaults, `--chunk` forwarding and help text preserved. This branch is smoke-validated but not merged/published/deployed.
+
 ---
 
 ## Supported model IDs and defaults
@@ -21,12 +23,13 @@ The SHI4/SQ4 rows above are RDNA3-only (their prefill GEMMs are WMMA).
 
 Key `serve.py` flags:
 
-- `--model PATH`, `--engram PATH`, `--mmproj PATH|none`, `--draft PATH`
+- `--model PATH`, `--engram PATH`, `--mmproj PATH|none`, `--draft PATH` (`--draft` accepts a DSpark drafter GGUF for Inkling or a DFlash draft directory for Ling)
 - `--host 127.0.0.1`, `--port 8000`, `--name MODEL_ID`
 - `--capacity 204800` (sparse virtual KV context limit reported as `max_model_len` in `/v1/models`)
 - `--image-max-tokens 4096` (max visual tokens per image before `smart_resize` downscaling)
 - `--cache-dir ~/.cache/shifter-780m` (set empty `""` to disable disk prefix cache persistence)
-- `--spec-k N`, `--mtp-vocab V` (`--spec-k 0` disables speculative decoding)
+- `--chunk N` (forwarded to the engine as `--chunk N`; e.g. Inkling-2-Mini uses `512`; default is the engine default)
+- `--spec-k N`, `--mtp-vocab V` (`--spec-k 0` disables speculative decoding; Ling DFlash supports `1..15`)
   - **Non-English text:** with `--mtp-vocab V` the MTP draft only picks from the first `V` token ids, which follow
     the BPE merge order and favour English and code. On Italian prose (Qwen4 EXL3, `--spec-k 1`, greedy, 400 tokens)
     the draft acceptance was 54% with `32768`, 56% with `65536` and 80% with `--mtp-vocab 0` (full vocabulary):

@@ -16,9 +16,13 @@ prefill GEMMs, FlashAttention, MTP verify and ViT vision — was **merged upstre
 [PR #29](https://github.com/busterwood/shifter-780m/pull/29)** on 2026-12-16 (merge commit
 `f40b67d`; it supersedes the earlier, narrower PR #11, which is closed). Upstream
 `busterwood/shifter-780m:master` carries the 680M path plus later serving/docs work; this fork
-`master` (published `85c15f0` 2026-12-20; local docs commit(s) on top) keeps the 680M-specific
+`master` (published `85c15f0` 2026-12-20; local docs commits on top) keeps the 680M-specific
 docs, performance notes, model-expansion work (Inkling-2-Mini and Ling-3.0-tiny EXL3) and
-results that were deliberately excluded from the PR.
+results that were deliberately excluded from the PR. A local validation branch
+**`merge/upstream-61a7e16 @ 91b37b5`** (cut from local `master @ b00a4ae`) merges upstream
+`61a7e16` — including the `shifter_serve/` package split — with all 9 local server hooks
+preserved; host + K16 smoke checks passed 2026-12-21 (Qwen4 text/vision, Inkling-2-Mini,
+Ling-3.0-tiny), but it is **not merged into `master`, published, or deployed** yet.
 
 - **Architecture (what this fork adds):** [`docs/shifter-680m-architecture.md`](docs/shifter-680m-architecture.md)
 - **Performance (measured 680M numbers):** [`docs/shifter-680m-performance.md`](docs/shifter-680m-performance.md)
