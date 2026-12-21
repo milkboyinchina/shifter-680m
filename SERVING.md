@@ -2,7 +2,7 @@
 
 Reference guide for `serve.py` (OpenAI-compatible HTTP server) and `build/engine` (standalone Vulkan CLI). For installation and quick-start model downloads, see [`README.md`](README.md).
 
-On the validated local `merge/upstream-61a7e16 @ 91b37b5` branch, `serve.py` is a thin launcher for the `shifter_serve/` package (`app`, `engine`, `generation`, `http_api`, `output`, `paths`, `prompt`), with the fork's Ling/Inkling/Qwen4 detection, EOS defaults, `--chunk` forwarding and help text preserved. This branch is smoke-validated but not merged/published/deployed.
+On `master` (merged upstream `61a7e16` at `e9266fd`, deployed on K16 2026-12-21), `serve.py` is a thin launcher for the `shifter_serve/` package (`app`, `engine`, `generation`, `http_api`, `output`, `paths`, `prompt`), with the fork's Ling/Inkling/Qwen4 detection, EOS defaults, `--chunk` forwarding and help text preserved.
 
 ---
 

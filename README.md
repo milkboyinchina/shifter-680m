@@ -16,13 +16,14 @@ prefill GEMMs, FlashAttention, MTP verify and ViT vision — was **merged upstre
 [PR #29](https://github.com/busterwood/shifter-780m/pull/29)** on 2026-12-16 (merge commit
 `f40b67d`; it supersedes the earlier, narrower PR #11, which is closed). Upstream
 `busterwood/shifter-780m:master` carries the 680M path plus later serving/docs work; this fork
-`master` (published `85c15f0` 2026-12-20; local docs commits on top) keeps the 680M-specific
-docs, performance notes, model-expansion work (Inkling-2-Mini and Ling-3.0-tiny EXL3) and
-results that were deliberately excluded from the PR. A local validation branch
-**`merge/upstream-61a7e16 @ 91b37b5`** (cut from local `master @ b00a4ae`) merges upstream
-`61a7e16` — including the `shifter_serve/` package split — with all 9 local server hooks
-preserved; host + K16 smoke checks passed 2026-12-21 (Qwen4 text/vision, Inkling-2-Mini,
-Ling-3.0-tiny), but it is **not merged into `master`, published, or deployed** yet.
+`master` (published `e9266fd` 2026-12-21) keeps the 680M-specific docs, performance notes,
+model-expansion work (Inkling-2-Mini and Ling-3.0-tiny EXL3) and results that were
+deliberately excluded from the PR. `master` merges upstream `61a7e16` (including the
+`shifter_serve/` package split) with all 9 local server hooks preserved; host + K16 smoke
+checks passed 2026-12-21 (Qwen4 text/vision, Inkling-2-Mini, Ling-3.0-tiny), and `e9266fd` is
+**deployed on the K16** since 2026-12-21 (engine build md5
+`f58351e71b1c751b1865d2908477def0`, 128 SPIR-V; the prior `d79e268` engine/build is kept in the
+K16 backup `~/shifter-680m.bak-d79e268-20261221-0241.tar.gz`).
 
 - **Architecture (what this fork adds):** [`docs/shifter-680m-architecture.md`](docs/shifter-680m-architecture.md)
 - **Performance (measured 680M numbers):** [`docs/shifter-680m-performance.md`](docs/shifter-680m-performance.md)
@@ -87,8 +88,8 @@ above): Inkling-2-Mini (`sc_3.10bpw`, 32K cap, plain decode) measures **158.7 pp
 at 1K and **112.8 / 12.2** at 3.5K; Ling-3.0-tiny (`mul1` 4.0bpw, 131K cap, plain decode)
 measures **530.0 / 40.9** at 1K and **408.8 / 39.0** at 3.5K on the current branch (published
 baseline **447.8 / 31.9** and **249.3 / 24.3**). Both ran on isolated staging builds that are
-now merged into `master`; the deployed K16 engine (`680m-prefill-perf @ d79e268`) predates
-them. Conditions and caveats:
+now merged into `master`; `master @ e9266fd` is deployed on the K16 since 2026-12-21 (prior
+`d79e268` engine kept as rollback backup). Conditions and caveats:
 [`docs/shifter-680m-performance.md`](docs/shifter-680m-performance.md) §10.
 
 ## Ceiling on the 680M — how much is left?
